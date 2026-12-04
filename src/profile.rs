@@ -12,6 +12,82 @@ pub(crate) struct Run {
     pub(crate) center: f64,
 }
 
+// Occupied ordinate range across the selected column profiles.
+pub(crate) fn envelope(runs: &[Run], edges: impl Fn(&Run) -> [f64; 2]) -> [f64; 2] {
+    runs.iter()
+        .map(edges)
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], [a, b]| {
+            [lo.min(a), hi.max(b)]
+        })
+}
+
+// Selected adjacent column profiles and their source pigment in lattice coordinates.
+#[derive(Clone, Copy)]
+pub(crate) struct Strip<'a> {
+    pub(crate) runs: &'a [Run],
+    pub(crate) first: i64,
+    pub(crate) width: f64,
+    pub(crate) drift: f64,
+    pub(crate) sample: &'a dyn Fn(i64, i64) -> f32,
+}
+
+impl Strip<'_> {
+    pub(crate) fn section(&self, y: i64, pad: i64) -> impl Iterator<Item = (i64, f64)> + '_ {
+        (-pad..self.runs.len() as i64 + pad).map(move |j| {
+            let x = self.first + j;
+            let near = self
+                .runs
+                .get(j as usize)
+                .is_none_or(|r| r.start - 1. <= y as f64 && y as f64 <= r.end + 1.);
+            let ink = if near { (self.sample)(x, y) } else { 0. };
+            (x, f64::from(ink))
+        })
+    }
+}
+
+pub(crate) fn centroid(samples: impl Iterator<Item = (i64, f64)>) -> Option<(f64, f64)> {
+    let (mut mass, mut moment) = (0., 0.);
+    for (x, weight) in samples {
+        mass += weight;
+        moment += x as f64 * weight;
+    }
+    (mass > 0.).then(|| (moment / mass, mass))
+}
+
+pub(crate) struct Lobe {
+    pub(crate) pixels: usize,
+    pub(crate) center: f64,
+    pub(crate) mass: f64,
+    pub(crate) lo: f64,
+    pub(crate) hi: f64,
+}
+
+// A horizontal section can cross both sides of a peak. Each connected footprint
+// exposes its weighted center and the fractional coverage at its two flanks.
+pub(crate) fn lobes(samples: impl Iterator<Item = (i64, f64)>) -> Vec<Lobe> {
+    let mut result = Vec::new();
+    let mut current = None;
+    for (x, w) in samples.chain(std::iter::once((0, 0.))) {
+        if w > 0. {
+            let lobe = current.get_or_insert(Lobe {
+                pixels: 0,
+                center: 0.,
+                mass: 0.,
+                lo: x as f64 + 0.5 - w,
+                hi: 0.,
+            });
+            lobe.pixels += 1;
+            lobe.hi = x as f64 - 0.5 + w;
+            lobe.mass += w;
+            lobe.center += w * x as f64;
+        } else if let Some(mut lobe) = current.take() {
+            lobe.center /= lobe.mass;
+            result.push(lobe);
+        }
+    }
+    result
+}
+
 // Locate the half-height edge of the first rising flank. A second, stronger
 // stroke at the far end of a vertical run must not move this edge.
 fn edge_offset(flank: impl Iterator<Item = f32> + Clone) -> f64 {
@@ -68,31 +144,30 @@ pub(crate) fn runs(samples: impl Iterator<Item = (i64, f32)>, params: &TracePara
     result
 }
 
-// Prefer integrated coverage of short profiles. If they are rare, the
-// median of all profiles is an upper bound on the physical stroke width.
+const MIN_SHORT_DIVISOR: usize = 20; // Some short cross sections are needed for estimating the physical pen width.
+pub(crate) const SHORT_PROFILE: f64 = 6.; // A short column offers a transverse estimate of the pen.
+pub(crate) fn median(values: &mut [f64]) -> Option<f64> {
+    let mid = values.len() / 2;
+    (!values.is_empty()).then(|| *values.select_nth_unstable_by(mid, f64::total_cmp).1)
+}
+
+// Short profiles estimate pen width; tall profiles provide an upper bound.
 fn profile_width(runs: impl Iterator<Item = Run>) -> Option<(f64, bool)> {
     let mut masses = Vec::new();
     let mut short = Vec::new();
     for run in runs {
         masses.push(run.mass);
-        if run.hi - run.lo <= 6. {
+        if run.hi - run.lo <= SHORT_PROFILE {
             short.push(run.mass);
         }
     }
-    if masses.is_empty() {
-        return None;
-    }
-    let enough_short = short.len() * 20 >= masses.len();
-    let values = if enough_short {
+    let enough_short = short.len() * MIN_SHORT_DIVISOR >= masses.len();
+    let widths = if enough_short {
         &mut short
     } else {
         &mut masses
     };
-    let mid = values.len() / 2;
-    Some((
-        *values.select_nth_unstable_by(mid, f64::total_cmp).1,
-        enough_short,
-    ))
+    median(widths).map(|m| (m, enough_short))
 }
 
 pub(crate) fn line_width(

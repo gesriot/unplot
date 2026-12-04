@@ -41,7 +41,7 @@ pub(crate) fn span(area: &Quad, axis: usize, at: f64) -> (f64, f64) {
     (lo, hi)
 }
 
-fn pixel_range((lo, hi): (f64, f64), limit: u32) -> Range<u32> {
+pub(crate) fn pixel_range((lo, hi): (f64, f64), limit: u32) -> Range<u32> {
     let start = (lo - 0.5).ceil() as u32;
     let end = ((hi - 0.5).floor() + 1.) as u32;
     start.min(limit)..end.min(limit)
@@ -83,12 +83,10 @@ impl<'a> Region<'a> {
 
     pub(crate) fn bounds(&self, frame: &Frame) -> [[f64; 2]; 2] {
         let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
-        for (y, row) in self
-            .ys
-            .clone()
-            .zip(&self.rows)
-            .filter(|(_, r)| !r.is_empty())
-        {
+        for (y, row) in self.ys.clone().zip(&self.rows) {
+            if row.is_empty() {
+                continue;
+            }
             for x in [row.start, row.end - 1] {
                 let point = frame.to_axes([f64::from(x) + 0.5, f64::from(y) + 0.5]);
                 for (range, value) in bounds.iter_mut().zip(point) {
@@ -102,15 +100,10 @@ impl<'a> Region<'a> {
 
     pub(crate) fn nearest(&self, frame: &Frame, s: f64, t: f64) -> Option<(u32, u32, [u8; 3])> {
         let [x, y] = frame.to_pixel([s, t]);
-        let (x, y) = (x.floor() as i64, y.floor() as i64);
-        let row = self.rows.get((y - i64::from(self.ys.start)) as usize)?;
-        if x < 0 || !row.contains(&(x as u32)) {
-            return None;
-        }
-        Some((
-            x as u32,
-            y as u32,
-            self.image.get_pixel(x as u32, y as u32).0,
-        ))
+        let x = u32::try_from(x.floor() as i64).ok()?;
+        let y = u32::try_from(y.floor() as i64).ok()?;
+        let row = self.rows.get(y.checked_sub(self.ys.start)? as usize)?;
+        row.contains(&x)
+            .then(|| (x, y, self.image.get_pixel(x, y).0))
     }
 }

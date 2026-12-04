@@ -10,18 +10,24 @@ impl Histogram {
     }
 
     pub(crate) fn add(&mut self, rgb: [u8; 3]) {
-        let [r, g, b] = rgb.map(usize::from);
-        let bin = &mut self.bins[(r >> 4) * 256 + (g >> 4) * 16 + (b >> 4)];
+        let [r, g, b] = rgb.map(|v| usize::from(v >> 4));
+        let bin = &mut self.bins[r * 256 + g * 16 + b];
         bin[0] += 1;
-        bin[1] += r as u64;
-        bin[2] += g as u64;
-        bin[3] += b as u64;
+        for (sum, c) in bin[1..].iter_mut().zip(rgb) {
+            *sum += u64::from(c);
+        }
     }
 
     pub(crate) fn background(&self) -> Option<[f64; 3]> {
         let &[count, r, g, b] = self.bins.iter().max_by_key(|bin| bin[0])?;
         (count != 0).then(|| [r, g, b].map(|v| v as f64 / count as f64))
     }
+}
+
+pub(crate) fn contrast(bg: [f64; 3], rgb: [u8; 3]) -> f64 {
+    (0..3)
+        .map(|c| (bg[c] - f64::from(rgb[c])).abs())
+        .fold(0., f64::max)
 }
 
 pub(crate) struct Mixture {
@@ -60,8 +66,6 @@ impl Mixture {
 
 // Sampling at most 192 columns keeps thin curves represented on wide charts.
 const SAMPLE_COLUMNS: f64 = 192.;
-// Below ten RGB levels many apparent strokes are just background noise.
-const BACKGROUND_SLOP: f32 = 10.;
 // A hue vote needs more chroma than an explicit hint, which already fixes direction.
 const VOTE_CHROMA: f32 = 6.;
 const HINT_CHROMA: f32 = 3.;
@@ -75,14 +79,12 @@ const HUE_COSINE: f32 = 0.75;
 const MIN_COVERAGE_DIVISOR: usize = 4;
 // A 40% darker neutral core can outweigh faint color acquired at grid crossings.
 const DARK_CORE_RATIO: f32 = 1.4;
-const MAX_TINT_CHROMA: f32 = 48.;
 // The upper-middle decile range favors solid cores and omits isolated dark marks.
 const CORE_LOW_PERCENT: usize = 75;
 const CORE_HIGH_PERCENT: usize = 90;
 // A changing signal should have at least half the prominence of a straight
 // alternative; 36 levels suffice even next to a black axis.
 const VISIBLE_VOTE_CONTRAST: f32 = 36.;
-const MIN_TYPICAL_PEAK: f32 = 0.1; // Keep thresholds above tiny residual mixtures.
 
 #[derive(Clone, Copy, Default)]
 struct Ink {
@@ -124,41 +126,29 @@ pub(crate) fn stroke(
     frame: &crate::Frame,
     guides: &crate::guides::Guides,
     params: &crate::TraceParams,
-    include_levels: bool,
 ) -> Option<([u8; 3], f32)> {
     let background = region.background;
     let bg = background.map(|v| v as f32);
+    let paper = background.map(|v| v.round() as u8);
     let hint = params.line_color.map(|rgb| Ink::new(rgb, bg));
-    let mut colors = Vec::new();
-    let mut neutral = Vec::new();
-    let mut all_colors = Vec::new();
-    let mut all_neutral = Vec::new();
+    let mut columns = Vec::new();
     let mut sampled = 0;
     let mut clear_columns = 0;
     let [[s0, s1], [t0, t1]] = region.bounds(frame);
     let step = ((s1 - s0 + 1.) / SAMPLE_COLUMNS).ceil().max(1.) as usize;
     for s in (s0.ceil() as i64..=s1.floor() as i64).step_by(step) {
-        let mut color = Ink::default();
-        let mut gray = Ink::default();
-        let mut flat_color = Ink::default();
-        let mut flat_gray = Ink::default();
+        let mut votes = [[Ink::default(); 2]; 2];
         let mut inside = false;
         for t in t0.ceil() as i64..=t1.floor() as i64 {
             let Some((x, y, rgb)) = region.nearest(frame, s as f64, t as f64) else {
                 continue;
             };
             inside = true;
-            if (0..3).all(|i| (f32::from(rgb[i]) - bg[i]).abs() < BACKGROUND_SLOP)
-                || guides.is_ruling(x, y, rgb)
-            {
+            if rgb == paper || guides.is_ruling(x, y, rgb) {
                 continue;
             }
             let ink = Ink::new(rgb, bg);
-            let (color, gray) = if guides.straight_vote(x, y) {
-                (&mut flat_color, &mut flat_gray)
-            } else {
-                (&mut color, &mut gray)
-            };
+            let [color, gray] = &mut votes[usize::from(guides.straight_vote(x, y))];
             if ink.chroma >= VOTE_CHROMA
                 && ink.prominence() > color.prominence()
                 && hint.is_none_or(|h| h.chroma < HINT_CHROMA || h.agrees(ink))
@@ -173,24 +163,28 @@ pub(crate) fn stroke(
         }
         // Compression halos around a constant level are too faint to establish
         // a second curve. Count columns with visible ink away from the ridge.
+        let [[color, gray], [flat_color, flat_gray]] = votes;
         let strongest = flat_color.contrast.max(flat_gray.contrast);
         if color.contrast.max(gray.contrast)
             >= MIN_GRAY_CONTRAST.max((strongest / 2.).min(VISIBLE_VOTE_CONTRAST))
         {
             clear_columns += 1;
         }
-        // Keep one vote per column also for a genuinely constant signal.
-        all_colors.push(if color.prominence() >= flat_color.prominence() {
-            color
-        } else {
-            flat_color
-        });
-        all_neutral.push(if gray.contrast >= flat_gray.contrast {
-            gray
-        } else {
-            flat_gray
-        });
         sampled += usize::from(inside);
+        columns.push(votes);
+    }
+    let min_votes = sampled.div_ceil(MIN_COVERAGE_DIVISOR).max(1);
+    // A constant signal can contribute its straight sections when there are few other votes.
+    let use_levels = clear_columns < min_votes;
+    let mut colors = Vec::new();
+    let mut neutral = Vec::new();
+    for [[mut color, mut gray], [flat_color, flat_gray]] in columns {
+        if use_levels && flat_color.prominence() > color.prominence() {
+            color = flat_color;
+        }
+        if use_levels && flat_gray.contrast > gray.contrast {
+            gray = flat_gray;
+        }
         if color.chroma >= VOTE_CHROMA {
             colors.push(color);
         }
@@ -198,44 +192,13 @@ pub(crate) fn stroke(
             neutral.push(gray);
         }
     }
-    let min_votes = sampled.div_ceil(MIN_COVERAGE_DIVISOR).max(1);
-    // Prefer changing ordinates across the plot. A lone constant level still
-    // supplies the stroke when no coherent alternative spans enough columns.
-    if include_levels || clear_columns < min_votes {
-        colors = all_colors
-            .into_iter()
-            .filter(|v| v.chroma >= VOTE_CHROMA)
-            .collect();
-        neutral = all_neutral
-            .into_iter()
-            .filter(|v| v.contrast >= MIN_GRAY_CONTRAST)
-            .collect();
-    }
-    // A nominal or eyedropper hue can guide selection even after JPEG has
-    // reduced the chroma. Otherwise choose the most frequent hue direction.
-    let colored_hint = hint.filter(|h| h.chroma >= HINT_CHROMA);
-    let hue = colored_hint.or_else(|| {
-        colors
-            .iter()
-            .copied()
-            .max_by_key(|a| colors.iter().filter(|b| a.agrees(**b)).count())
-    });
+    // The most frequent hue direction is shared by the visible stroke cores.
+    let hue = colors
+        .iter()
+        .copied()
+        .max_by_key(|a| colors.iter().filter(|b| a.agrees(**b)).count());
     if let Some(h) = hue {
         colors.retain(|c| h.agrees(*c));
-    }
-    if let Some(h) = colored_hint
-        && colors.len() < min_votes
-    {
-        // A JPEG stroke may retain only a few RGB levels of its original hue.
-        if neutral.len() < min_votes
-            || neutral
-                .iter()
-                .filter(|c| c.chroma >= 1. && h.agrees(**c))
-                .count()
-                < min_votes.div_ceil(2)
-        {
-            return None;
-        }
     }
     // A black stroke antialiased over a tinted grid acquires a faint hue.
     // Keep it neutral if the darker neutral core persists across the image.
@@ -244,15 +207,14 @@ pub(crate) fn stroke(
         && neutral.len() >= min_votes
         && neutral.len() * 2 >= colors.len()
         && {
+            let quantile = |v: &mut [Ink], i| {
+                v.select_nth_unstable_by(i, |a, b| a.contrast.total_cmp(&b.contrast))
+                    .1
+                    .contrast
+            };
             let ci = colors.len() * 3 / 4;
             let ni = neutral.len() / 2;
-            let c = colors
-                .select_nth_unstable_by(ci, |a, b| a.contrast.total_cmp(&b.contrast))
-                .1;
-            let n = neutral
-                .select_nth_unstable_by(ni, |a, b| a.contrast.total_cmp(&b.contrast))
-                .1;
-            n.contrast > DARK_CORE_RATIO * c.contrast && c.chroma < MAX_TINT_CHROMA
+            quantile(&mut neutral, ni) > DARK_CORE_RATIO * quantile(&mut colors, ci)
         };
     let mut votes = if !darker_core
         && colors.len() >= min_votes
@@ -276,7 +238,7 @@ pub(crate) fn stroke(
     let mut peaks: Vec<_> = votes.iter().map(|v| mixture.alpha(v.rgb)).collect();
     let n = peaks.len() / 2;
     let peak = *peaks.select_nth_unstable_by(n, f32::total_cmp).1;
-    Some((color, peak.max(MIN_TYPICAL_PEAK)))
+    Some((color, peak))
 }
 
 #[cfg(test)]

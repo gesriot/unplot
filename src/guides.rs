@@ -2,6 +2,7 @@
 use crate::{Frame, region::Region, spines::Spines};
 use std::ops::Range;
 
+const SPINE_DEPTH_TOL: u8 = 16; // Grid and frame cores can differ slightly after rasterization.
 // Eight stretches distinguish a whole ruling from a short level, glyph or legend.
 const BLOCKS: usize = 8;
 // Twelve samples per stretch include ink in typical dotted patterns.
@@ -16,7 +17,6 @@ const DRIFT: usize = 2;
 // Ordinary rulings are thin even after antialiasing and scan blur.
 const MAX_WIDTH: usize = 6;
 // A core plus half a pixel of flanks can register a transverse profile.
-// A single-pixel grid can round to either side of an overlapping stroke.
 const MIN_PROFILE_WIDTH: f32 = 1.5;
 // RGB variation allowed for quantization and mild noise in a measured ruling.
 const SHADE_SLOP: u8 = 5;
@@ -35,19 +35,17 @@ struct Shade {
 
 impl Shade {
     fn new(rgb: [u8; 3], bg: [u8; 3]) -> Self {
-        let [r, g, b] = std::array::from_fn(|i| rgb[i].abs_diff(bg[i]));
-        Self {
-            rgb,
-            depth: r.max(g).max(b),
-        }
+        let depth = (0..3).map(|c| rgb[c].abs_diff(bg[c])).max().unwrap_or(0);
+        Self { rgb, depth }
     }
 
     fn matches(self, rgb: [u8; 3], bg: [u8; 3], floor: u8) -> bool {
         if self.depth == 0 {
             return false;
         }
-        let ink = std::array::from_fn::<_, 3, _>(|c| i32::from(bg[c]) - i32::from(rgb[c]));
-        let ref_ink = std::array::from_fn::<_, 3, _>(|c| i32::from(bg[c]) - i32::from(self.rgb[c]));
+        let difference =
+            |v: [u8; 3]| std::array::from_fn::<_, 3, _>(|c| i32::from(bg[c]) - i32::from(v[c]));
+        let (ink, ref_ink) = (difference(rgb), difference(self.rgb));
         let channel = (0..3).max_by_key(|&c| ref_ink[c].abs()).unwrap_or(0);
         let depth = ink[channel] * ref_ink[channel].signum();
         // At a crossing a different hue is still data, even at equal brightness.
@@ -66,6 +64,7 @@ struct Band {
     center: f64,
     mass: [f32; 3],
     shade: Shade,
+    member: bool,
 }
 
 impl Band {
@@ -107,6 +106,7 @@ impl Band {
             center,
             mass,
             shade,
+            member: false,
         })
     }
 
@@ -121,11 +121,16 @@ impl Band {
 struct Axis {
     first: i64,
     mask: Vec<(Shade, u8)>,
-    profile: Vec<(Shade, u8)>,
+    floors: Vec<u8>,
     straight: Vec<bool>,
     dots: Vec<(Shade, u8, bool)>,
     bands: Vec<Band>,
-    members: Vec<bool>,
+}
+
+// Dash phase and the transverse width bound the distance to visible edge ink.
+pub(crate) fn dot_edge_reach(width: f64) -> f64 {
+    const EDGE_PHASE: f64 = 4.; // A dash can start after a short blank phase.
+    EDGE_PHASE + width
 }
 
 fn dotted_profile(
@@ -141,7 +146,7 @@ fn dotted_profile(
     }
     // A dotted ruling alternates ink and paper almost from edge to edge.
     // Parallel horizontal rulings also share the phase of their dots.
-    let margin = (0.01 * span).clamp(2., 12.);
+    let margin = (0.01 * span).clamp(DRIFT as f64, SAMPLES as f64); // Keep phase samples clear of border ink.
     let mut dots = Vec::with_capacity(count);
     for i in 0..count {
         let mut cores = [Shade::default(); BLOCKS];
@@ -156,27 +161,20 @@ fn dotted_profile(
                     .map(|rgb| Shade::new(rgb, bg))
                     .unwrap_or_default()
             });
-            let high = *values
-                .iter()
+            let high = values
+                .into_iter()
                 .max_by_key(|s| s.depth)
-                .expect("a sample window has pixels");
+                .unwrap_or_default();
             let low = values.iter().map(|v| v.depth).min().unwrap_or(0);
             let mid = low + (high.depth - low) / 2;
-            let transitions = values
-                .windows(2)
-                .filter(|v| (v[0].depth > mid) != (v[1].depth > mid))
-                .count();
-            if transitions >= 2
-                && high.depth >= MIN_INK
-                && u16::from(low) * 3 < u16::from(high.depth) * 2
-            {
+            let pattern = values.iter().enumerate().fold(0u128, |bits, (j, v)| {
+                bits | (u128::from(v.depth > mid) << j)
+            });
+            let transitions = (pattern ^ (pattern >> 1)) & ((1 << (SAMPLES - 1)) - 1);
+            if transitions.count_ones() >= 2 && high.depth >= MIN_INK {
                 *core = high;
                 hits += 1;
-                for (j, v) in values.iter().enumerate() {
-                    if v.depth > mid {
-                        bits |= 1 << (k * SAMPLES + j);
-                    }
-                }
+                bits |= pattern << (k * SAMPLES);
             } else if k + 1 - hits > 1 {
                 break;
             }
@@ -190,11 +188,31 @@ fn dotted_profile(
             };
         dots.push((core, weakest, bits));
     }
+    let mut offset = first;
     for group in dots.chunk_by_mut(|a, b| (a.0.depth > 0) == (b.0.depth > 0)) {
-        if group.len() > MAX_WIDTH + DRIFT {
-            group.fill((Shade::default(), 0, 0));
+        let reach = dot_edge_reach(group.len() as f64).floor() as usize;
+        let wide = group.len() > MAX_WIDTH + DRIFT;
+        for (i, candidate) in group.iter_mut().enumerate() {
+            let (core, weakest, _) = *candidate;
+            if core.depth == 0 {
+                continue;
+            }
+            let q = (offset + i as i64) as f64;
+            let touches = |edge, sign| {
+                (0..=span.ceil() as usize)
+                    .map(|d| sample(q, edge + sign * d as f64))
+                    .skip_while(Option::is_none)
+                    .take(reach + 1)
+                    .flatten()
+                    .any(|rgb| core.matches(rgb, bg, (weakest / 2).max(SHADE_SLOP + 1)))
+            };
+            if wide || !touches(along[0], 1.) || !touches(along[1], -1.) {
+                *candidate = (Shade::default(), 0, 0);
+            }
         }
+        offset += group.len() as i64;
     }
+    const PHASE_DIVISOR: u32 = 5; // Parallel dot patterns disagree on less than a fifth of ink samples.
     dots.iter()
         .enumerate()
         .map(|(i, &(core, weakest, bits))| {
@@ -202,7 +220,8 @@ fn dotted_profile(
                 && dots.iter().enumerate().any(|(j, &(other, _, pattern))| {
                     i.abs_diff(j) > MAX_WIDTH
                         && other.depth > 0
-                        && (bits ^ pattern).count_ones() * 5 < (bits | pattern).count_ones()
+                        && (bits ^ pattern).count_ones() * PHASE_DIVISOR
+                            < (bits | pattern).count_ones()
                 });
             (core, weakest, parallel)
         })
@@ -255,28 +274,21 @@ impl Axis {
                     && peaks.iter().filter(|v| **v >= MIN_INK).count() >= BLOCKS - 1
             })
             .collect();
-        let mut bands = Vec::new();
-        let mut i = 0;
-        while i < count {
-            if !present[i] {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < count && present[i] {
-                i += 1;
-            }
-            if i - start > MAX_WIDTH + 2 * DRIFT {
-                continue;
-            }
-            let pixels = start.saturating_sub(DRIFT)..(i + DRIFT).min(count);
-            if let Some(band) = Band::measure(&profile, pixels, bg) {
-                bands.push(band);
-            }
-        }
-        let mut members = vec![false; bands.len()];
+        let starts = (0..count).filter(|&i| present[i] && (i == 0 || !present[i - 1]));
+        let ends = (1..=count).filter(|&i| present[i - 1] && (i == count || !present[i]));
+        let mut bands: Vec<_> = starts
+            .zip(ends)
+            .filter_map(|(a, b)| {
+                Band::measure(
+                    &profile,
+                    a.saturating_sub(DRIFT)..(b + DRIFT).min(count),
+                    bg,
+                )
+            })
+            .collect();
         // A ruling has same-ink neighbors at equal pitch; one missing tick is allowed.
-        for (b, mid) in bands.iter().enumerate() {
+        for b in 0..bands.len() {
+            let mid = &bands[b];
             let prev = (0..b).rev().find(|&j| mid.similar(&bands[j]));
             let next = (b + 1..bands.len()).find(|&j| mid.similar(&bands[j]));
             if let (Some(a), Some(c)) = (prev, next) {
@@ -287,27 +299,24 @@ impl Axis {
                 if (long - short).abs().min((long - 2. * short).abs())
                     <= PITCH_ABS_TOL + PITCH_REL_TOL * short
                 {
-                    members[a] = true;
-                    members[b] = true;
-                    members[c] = true;
+                    for j in [a, b, c] {
+                        bands[j].member = true;
+                    }
                 }
             }
         }
         // For color voting even an isolated or partly covered straight stroke
         // is weak evidence. Broad occupied bands can instead be a dense signal.
-        let mut straight: Vec<bool> = profile
-            .iter()
-            .map(|blocks| {
-                let mut sorted = *blocks;
-                sorted.sort_unstable_by_key(|s| s.depth);
-                let shade = sorted[BLOCKS / 2];
-                let matching = blocks
-                    .iter()
-                    .filter(|s| s.depth >= MIN_INK && shade.matches(s.rgb, bg, shade.depth / 2))
-                    .count();
-                matching >= BLOCKS / 2
-            })
-            .collect();
+        let mut straight = Vec::with_capacity(count);
+        for mut blocks in profile {
+            blocks.sort_unstable_by_key(|s| s.depth);
+            let shade = blocks[BLOCKS / 2];
+            let matching = blocks
+                .iter()
+                .filter(|s| s.depth >= MIN_INK && shade.matches(s.rgb, bg, shade.depth / 2))
+                .count();
+            straight.push(matching >= BLOCKS / 2);
+        }
         for run in straight.chunk_by_mut(|a, b| a == b) {
             if run.len() > MAX_WIDTH + DRIFT {
                 run.fill(false);
@@ -317,22 +326,13 @@ impl Axis {
         let straight = (0..count)
             .map(|j| straight[j.saturating_sub(1)..(j + 2).min(count)].contains(&true))
             .collect();
-        let profile = profile
-            .into_iter()
-            .map(|mut stretches| {
-                stretches.sort_unstable_by_key(|s| s.depth);
-                stretches[BLOCKS / 2]
-            })
-            .zip(floors)
-            .collect();
         Self {
             first,
-            profile,
+            floors,
             straight,
             dots,
             mask: vec![(Shade::default(), 0); count],
             bands,
-            members,
         }
     }
 
@@ -340,10 +340,7 @@ impl Axis {
     // still has the ink measured at the neighboring ticks.
     fn underlying_ruling(&self, position: f64) -> Option<&Band> {
         let mut previous: Option<&Band> = None;
-        for (band, &member) in self.bands.iter().zip(&self.members) {
-            if !member {
-                continue;
-            }
+        for band in self.bands.iter().filter(|b| b.member) {
             if let Some(prev) = previous
                 && band.similar(prev)
             {
@@ -368,18 +365,10 @@ impl Axis {
                 .iter()
                 .enumerate()
                 .any(|(j, b)| j != i && band.similar(b));
-            let cross = parallel
-                && other
-                    .bands
-                    .iter()
-                    .zip(&other.members)
-                    .any(|(b, &m)| m && band.similar(b));
+            let cross = parallel && other.bands.iter().any(|b| b.member && band.similar(b));
             // A single full-height guide cannot be a long horizontal data level.
             let isolated = vertical && self.bands.len() == 1 && other.bands.is_empty();
-            // A full-height side at the edge of the plot can be an axis spine.
-            let spine =
-                vertical && (band.center < 1. || self.mask.len() as f64 - 1. - band.center < 1.);
-            let measured = self.members[i] || cross || isolated || spine;
+            let measured = band.member || cross || isolated;
             let template = if measured {
                 Some(band)
             } else {
@@ -404,38 +393,28 @@ impl Axis {
                     .mass
                     .iter()
                     .any(|v| v.abs() >= MIN_PROFILE_WIDTH * f32::from(core.depth));
+                let shift = if resolved { offset } else { 0 };
                 for j in band.pixels.clone() {
-                    let (mut shade, mut floor) = (core, 0);
-                    if direct {
-                        let shift = if resolved { offset } else { 0 };
-                        let Some(&(pixel, low)) = j
-                            .checked_add_signed(shift)
-                            .and_then(|i| self.profile.get(i))
+                    let floor = if direct && (measured || resolved) {
+                        let Some(&floor) =
+                            j.checked_add_signed(shift).and_then(|i| self.floors.get(i))
                         else {
                             continue;
                         };
-                        if pixel.depth < MIN_INK {
-                            continue;
-                        }
-                        // The exposed flank of the neighboring tick estimates the
-                        // underlying grid even where the curve covers its center.
-                        if !measured && resolved && pixel.depth < core.depth {
-                            shade = pixel;
-                        }
-                        if measured || resolved {
-                            floor = low;
-                        }
-                    }
-                    self.mask[j] = (shade, floor);
+                        floor
+                    } else {
+                        0
+                    };
+                    self.mask[j] = (core, floor);
                 }
             }
         }
     }
+    fn index(&self, q: f64) -> usize {
+        (q.round() as i64 - self.first) as usize
+    }
     fn at(&self, q: f64) -> (Shade, u8) {
-        self.mask
-            .get((q.round() as i64 - self.first) as usize)
-            .copied()
-            .unwrap_or_default()
+        self.mask.get(self.index(q)).copied().unwrap_or_default()
     }
 }
 
@@ -460,9 +439,10 @@ impl Guides {
             frame,
             spines: Spines::new(region, &frame, [s, t], |axis, q, depth| {
                 let a = [&cols, &rows][axis];
-                a.bands.iter().zip(&a.members).any(|(b, &m)| {
-                    m && (b.center + a.first as f64 - q).abs() < 2.
-                        && b.shade.depth.abs_diff(depth) < 16
+                a.bands.iter().any(|b| {
+                    b.member
+                        && (b.center + a.first as f64 - q).abs() < 2.
+                        && b.shade.depth.abs_diff(depth) < SPINE_DEPTH_TOL
                 })
             }),
             cols,
@@ -475,25 +455,17 @@ impl Guides {
         [&self.cols, &self.rows]
             .into_iter()
             .zip(st)
-            .any(|(axis, q)| {
-                axis.straight
-                    .get((q.round() as i64 - axis.first) as usize)
-                    .copied()
-                    .unwrap_or(false)
-            })
+            .any(|(axis, q)| axis.straight.get(axis.index(q)).copied().unwrap_or(false))
     }
     // The unpaired horizontal candidate may itself be a constant dotted signal.
     pub(crate) fn dotted(&self, x: u32, y: u32, rgb: [u8; 3], min_depth: u8) -> (bool, bool) {
         let at = |a: &Axis, q: f64| {
-            let j = (q.round() as i64 - a.first) as usize;
-            a.dots
-                .get(j.saturating_sub(1)..(j.saturating_add(2)).min(a.dots.len()))
-                .unwrap_or_default()
-                .iter()
-                .fold((false, false), |(hit, paired), &(shade, weakest, p)| {
-                    let m = weakest >= min_depth && shade.matches(rgb, self.bg, 0);
-                    (hit || m, paired || m && p)
-                })
+            let j = a.index(q);
+            let Some(&(shade, weakest, paired)) = a.dots.get(j) else {
+                return (false, false);
+            };
+            let hit = weakest >= min_depth && shade.matches(rgb, self.bg, 0);
+            (hit, hit && paired)
         };
         let [s, t] = self.frame.to_axes([f64::from(x) + 0.5, f64::from(y) + 0.5]);
         let (row, paired) = at(&self.rows, t);

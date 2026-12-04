@@ -1,6 +1,8 @@
 // Long, narrow ink ridges provide a second observation of the clicked direction.
 use crate::{Frame, region::Region};
 
+const MIN_FIT_SHARE: f64 = 0.25; // A quarter of the scans must support the fitted slope.
+const FIT_SPREAD: f64 = 9.; // Votes confined to a small neighborhood cannot establish a direction.
 // A few dozen separated scanlines resolve small drifts at plot scale.
 const SCANS: usize = 48;
 // Ignore near-background noise and broad patches when locating thin ridges.
@@ -32,33 +34,30 @@ impl Ridges {
         let mid = (f64::from(along.start) + f64::from(along.end)) / 2.;
         let bg = region.background.map(|v| v.round() as u8);
         let mut points = Vec::new();
-        let mut scans = 0;
+        let scans = along.len().div_ceil(step);
         for p in along.clone().step_by(step) {
-            let mut start = 0;
-            let (mut mass, mut moment) = (0., 0.);
-            scans += 1;
-            for q in across.start..=across.end {
+            let row = across.clone().map(|q| {
                 let (x, y) = if vertical { (q, p) } else { (p, q) };
-                let depth =
-                    if q < across.end && region.rows[(y - region.ys.start) as usize].contains(&x) {
-                        let rgb = region.image.get_pixel(x, y).0;
-                        (0..3).map(|i| rgb[i].abs_diff(bg[i])).max().unwrap_or(0)
+                let coverage = if region.rows[(y - region.ys.start) as usize].contains(&x) {
+                    let rgb = region.image.get_pixel(x, y).0;
+                    let ink = (0..3).map(|c| rgb[c].abs_diff(bg[c])).max().unwrap_or(0);
+                    if ink >= MIN_DEPTH {
+                        f64::from(ink) / 256.
                     } else {
-                        0
-                    };
-                if depth >= MIN_DEPTH {
-                    if mass == 0. {
-                        start = q;
+                        0.
                     }
-                    moment += (f64::from(q - across.start) + 0.5) * f64::from(depth);
-                    mass += f64::from(depth);
-                } else if mass > 0. {
-                    if (q - start) as usize <= MAX_WIDTH {
-                        points.push([f64::from(p) + 0.5 - mid, moment / mass]);
-                    }
-                    (mass, moment) = (0., 0.);
-                }
-            }
+                } else {
+                    0.
+                };
+                (i64::from(q - across.start), coverage)
+            });
+            let along_center = f64::from(p) + 0.5 - mid;
+            points.extend(
+                crate::profile::lobes(row)
+                    .into_iter()
+                    .filter(|l| l.pixels <= MAX_WIDTH)
+                    .map(|l| [along_center, l.center + 0.5]),
+            );
         }
         let length = along.len() as f64;
         // The dominant image axis has a slope of at most one.
@@ -112,7 +111,9 @@ impl Ridges {
             }
             // Fit the slope only if the contributing samples span the plot.
             let variance = xx - x * x / n;
-            if n >= self.scans as f64 / 4. && variance / n > (self.length / 9.).powi(2) {
+            if n >= self.scans as f64 * MIN_FIT_SHARE
+                && variance / n > (self.length / FIT_SPREAD).powi(2)
+            {
                 estimates.push((sign * (slope + (xy - x * y / n) / variance), variance));
             }
         }
@@ -124,9 +125,6 @@ pub(crate) fn measured_frame(region: &Region<'_>, frame: Frame) -> Frame {
     let e = if horizontal { frame.u } else { frame.v };
     let clicked = e[1] / e[0];
     let length = region.xs.len().max(region.ys.len()) as f64;
-    if length < 32. {
-        return frame;
-    }
     let mut rows = Ridges::sample(region, false);
     let mut cols = Ridges::sample(region, true);
     let mut best = (0., clicked);
@@ -140,39 +138,34 @@ pub(crate) fn measured_frame(region: &Region<'_>, frame: Frame) -> Frame {
     let mut estimates = Vec::new();
     rows.slopes(best.1, 1., &mut estimates);
     cols.slopes(-best.1, -1., &mut estimates);
-    estimates.retain(|(s, _)| (s - clicked).abs() * length <= f64::from(MAX_DRIFT));
     if estimates.len() < 2 {
         return frame;
     }
     estimates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let half = estimates.iter().map(|v| v.1).sum::<f64>() / 2.;
     let mut weight = 0.;
-    let mut slope = clicked;
-    for (s, w) in estimates {
-        weight += w;
-        if weight >= half {
-            slope = s;
-            break;
-        }
-    }
-    // Subpixel transverse drift is indistinguishable from an image-axis ruling.
-    if slope.abs() * length < 0.35 {
+    let mut slope = estimates
+        .into_iter()
+        .find_map(|(s, w)| {
+            weight += w;
+            (weight >= half).then_some(s)
+        })
+        .unwrap_or(clicked);
+    const AXIAL_DRIFT: f64 = 0.35; // A subpixel shift is compatible with a horizontal ridge.
+    if slope.abs() * length < AXIAL_DRIFT {
         slope = 0.;
     }
     let norm = 1_f64.hypot(slope);
     let axis = [1. / norm, slope / norm];
     let perp = [-axis[1], axis[0]];
     let orient = |a: [f64; 2], b: [f64; 2]| {
-        if a[0] * b[0] + a[1] * b[1] < 0. {
-            a.map(|v| -v)
-        } else {
-            a
-        }
+        let sign = (a[0] * b[0] + a[1] * b[1]).signum();
+        a.map(|v| v * sign)
     };
-    let (u, v) = if horizontal {
-        (axis, perp)
+    let [u, v] = if horizontal {
+        [axis, perp]
     } else {
-        (perp, axis)
+        [perp, axis]
     };
     Frame {
         u: orient(u, frame.u),

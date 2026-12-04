@@ -1,5 +1,17 @@
 use crate::{TraceParams, profile::Run};
 
+const COMB_RUNS: usize = 5; // Repeated neighboring fragments can confirm a common vertical.
+const MIN_ELONGATION: f64 = 5.; // A dash needs a distinct major axis for projecting its ends.
+const PAIR_MASS: f64 = 1.4; // An isolated pair must carry more ink than a single pen cross section.
+const MIN_AXIS_TILT: f64 = 0.13; // An almost axial dash needs no transverse endpoint correction.
+const PLATEAU_DRIFT: f64 = 0.65; // Neighboring centers on a horizontal arm agree within a pixel.
+const LINK_PEAK: f32 = 0.69; // Isolated oblique joins require two visible cores.
+const PAIR_PEAK: f32 = 0.63; // A pair of isolated vertical fragments needs stronger endpoints.
+const CHAIN_PEAK: f32 = 0.43; // Repeated collinear dashes support weaker endpoints.
+const MIN_COMB_PEAK: f32 = 0.55; // Several aligned marks can corroborate a faint vertical limb.
+const MAX_RUN_REWARD: f64 = 2.; // A tall glyph cannot pay for a long jump by its mass alone.
+const MIN_CURVE_SUPPORT: usize = 12; // Detached grid dots cannot establish an alternative continuous curve.
+const MAX_DOT_HEIGHT: f64 = 12.; // Only short fragments of a measured ruling are removed.
 // Seven pixels per side distinguish a rectangle from the corners of a thick step.
 const MIN_BOX_SIDE: usize = 7;
 // Legend sides are thin, allowing a couple of pixels for antialiasing at corners.
@@ -22,14 +34,9 @@ pub(crate) fn exclude_boxes(columns: &mut [Vec<Run>]) {
             };
             let mut paired = 0;
             for (dx, next) in columns[left + 1..].iter().enumerate() {
-                if next.iter().any(upright) {
-                    if paired >= MIN_BOX_SIDE {
-                        boxes.push((left, left + dx + 1, lo, hi));
-                        break;
-                    }
-                    if dx <= CORNER_COLUMNS {
-                        continue;
-                    }
+                if next.iter().any(upright) && paired >= MIN_BOX_SIDE {
+                    boxes.push((left, left + dx + 1, lo, hi));
+                    break;
                 }
                 if next.iter().any(|r| edge(r, lo)) && next.iter().any(|r| edge(r, hi)) {
                     paired += 1;
@@ -67,29 +74,24 @@ pub(crate) fn viterbi(
         let gap = previous.len();
         let mut parents = Vec::with_capacity(current.len() + 1);
         let mut next = Vec::with_capacity(current.len() + 1);
-        for run in current {
-            let mut best = scores[gap] - params.gap_open;
+        for run in current.iter().map(Some).chain(std::iter::once(None)) {
+            let mut best = scores[gap] - if run.is_some() { params.gap_open } else { 0. };
             let mut parent = gap;
             for (i, old) in previous.iter().enumerate() {
-                let separation = (old.start - run.end).max(run.start - old.end).max(0.);
-                let score = scores[i] - params.jump_penalty * separation;
-                if score > best {
-                    (best, parent) = (score, i);
+                let cost = run.map_or(params.gap_open, |r| {
+                    params.jump_penalty * (old.start - r.end).max(r.start - old.end).max(0.)
+                });
+                if scores[i] - cost > best {
+                    (best, parent) = (scores[i] - cost, i);
                 }
             }
-            // Saturate the reward so a tall glyph cannot buy a long jump.
-            let strength = f64::from((run.peak / typical_peak).min(1.));
-            next.push(best + run.mass.min(2.) * (0.5 + 0.5 * strength));
+            let reward = run.map_or(-params.gap_penalty, |r| {
+                let strength = f64::from((r.peak / typical_peak).min(1.));
+                r.mass.min(MAX_RUN_REWARD) * (0.5 + 0.5 * strength)
+            });
+            next.push(best + reward);
             parents.push(parent);
         }
-        let (mut best, mut parent) = (scores[gap], gap);
-        for (i, &score) in scores[..gap].iter().enumerate() {
-            if score - params.gap_open > best {
-                (best, parent) = (score - params.gap_open, i);
-            }
-        }
-        next.push(best - params.gap_penalty);
-        parents.push(parent);
         history.push(parents);
         scores = next;
         previous = current;
@@ -161,18 +163,18 @@ pub(crate) fn exclude_dots(
     columns: &mut [Vec<Run>],
     limits: &[std::ops::RangeInclusive<i64>],
     limit: f64,
+    edge: f64,
     dot: impl Fn(usize, f64) -> (bool, bool),
 ) {
     // A train of short runs reaching both edges is also visible directly in
     // the sampling column. Leave a hole for the curve to cross on its own slope.
     for (c, range) in columns.iter_mut().zip(limits) {
-        let edge = limit.min(0.03 * (*range.end() - *range.start()) as f64);
-        if c.len() >= 5
+        if c.len() >= 2
             && c[0].start <= *range.start() as f64 + edge
             && c[c.len() - 1].end >= *range.end() as f64 - edge
             && c.windows(2).all(|p| p[1].start - p[0].end <= limit)
         {
-            c.retain(|r| r.end - r.start > 12.);
+            c.retain(|r| r.end - r.start > MAX_DOT_HEIGHT);
         }
     }
     // On a measured ruling, keep each crossing component and drop detached dots.
@@ -184,14 +186,18 @@ pub(crate) fn exclude_dots(
             let (grid, level) = dot(i, r.center);
             let id = ids[offsets[i] + j];
             let f = &mut flags[id];
-            f.0 &= grid && r.end - r.start <= 12.;
-            f.1 &= (level || grid) && r.end - r.start <= 12.;
+            f.0 &= grid && r.end - r.start <= MAX_DOT_HEIGHT;
+            f.1 &= (level || grid) && r.end - r.start <= MAX_DOT_HEIGHT;
             support[id] += usize::from(!grid && !level);
         }
     }
     let evidence = offsets
         .windows(2)
-        .filter(|w| ids[w[0]..w[1]].iter().any(|&id| support[id] >= 12))
+        .filter(|w| {
+            ids[w[0]..w[1]]
+                .iter()
+                .any(|&id| support[id] >= MIN_CURVE_SUPPORT)
+        })
         .count();
     let alternative = evidence * 2 > columns.len();
     for (i, c) in columns.iter_mut().enumerate() {
@@ -337,24 +343,27 @@ pub(crate) fn repair(
     }
     // A continuous body occupying most columns needs only a link between
     // exposed ends. Detached lettering inside a long hole has no such support.
-    let large = |id: usize| bounds[id].1 - bounds[id].0 >= (columns.len() / 12).max(12);
+    let large_span = (columns.len() / 12).max(MIN_CURVE_SUPPORT); // A continuous body spans multiple columns.
+    let large = |id: usize| bounds[id].1 - bounds[id].0 >= large_span;
+    let solid_min = columns.len() * 3 / 4; // A solid curve has long connected ink in most columns.
     let solid = columns
         .iter()
         .enumerate()
         .filter(|(i, c)| (0..c.len()).any(|j| large(ids[offsets[*i] + j])))
         .count()
-        * 4
-        > columns.len() * 3;
+        > solid_min;
     patches.fragmented = !solid;
     let comb = |col: &[Run]| {
-        col.windows(5).any(|w| {
+        col.windows(COMB_RUNS).any(|w| {
             w.windows(2)
-                .all(|p| p[1].start - p[0].end <= limit && p[0].peak >= 0.55 * peak)
+                .all(|p| p[1].start - p[0].end <= limit && p[0].peak >= MIN_COMB_PEAK * peak)
         })
     };
-    let perforated = columns.iter().filter(|c| comb(c)).count() * 10 > columns.len();
+    let comb_min = columns.len() / 10; // Recurring columns of dashes corroborate a perforated curve.
+    let perforated = columns.iter().filter(|c| comb(c)).count() > comb_min;
     // Fit the long axis of individual straight dashes. The nearest ink in
     // two thick strokes can be on their flanks rather than on the centerline.
+    let max_variance = width * width / 4.; // A straight dash fits inside the transverse pen radius.
     let axis = |id: usize, p: Point| {
         let [n, x, y, xx, xy, yy] = moments[id];
         let (cx, cy) = (x / n, y / n);
@@ -362,15 +371,15 @@ pub(crate) fn repair(
         let d = (xx - yy).hypot(2. * xy);
         let major = (xx + yy + d) / 2.;
         let minor = (xx + yy - d) / 2.;
-        if major <= 5. * minor.max(0.25) || major > 400. || minor > width * width / 4. {
+        if major <= MIN_ELONGATION * minor.max(0.25) || minor > max_variance {
             return p;
         }
         let angle = (2. * xy).atan2(xx - yy) / 2.;
         let (v, u) = angle.sin_cos();
-        if u.abs().min(v.abs()) < 0.13 {
+        if u.abs().min(v.abs()) < MIN_AXIS_TILT {
             return p;
         }
-        let normal = ((p[0] - cx) * (-v) + (p[1] - cy) * u).clamp(-width / 2., width / 2.);
+        let normal = (p[1] - cy) * u - (p[0] - cx) * v;
         [p[0] + normal * v, p[1] - normal * u]
     };
     let mut links = Vec::new();
@@ -387,7 +396,7 @@ pub(crate) fn repair(
             let gap = b.start - a.end;
             if solid && !repeated && !joins_plateau
                 || gap > limit
-                || a.peak.min(b.peak) < (if repeated { 0.43 } else { 0.63 }) * peak
+                || a.peak.min(b.peak) < (if repeated { CHAIN_PEAK } else { PAIR_PEAK }) * peak
             {
                 continue;
             }
@@ -395,7 +404,7 @@ pub(crate) fn repair(
             let close_below = k + 2 < col.len() && col[k + 2].start - b.end <= limit;
             if !close_above
                 && !close_below
-                && (solid && !repeated || a.mass.min(b.mass) < width * 1.4)
+                && (solid && !repeated || a.mass.min(b.mass) < width * PAIR_MASS)
             {
                 continue;
             }
@@ -430,7 +439,7 @@ pub(crate) fn repair(
                     {
                         continue;
                     }
-                    if a.peak.min(b.peak) < 0.69 * peak {
+                    if a.peak.min(b.peak) < LINK_PEAK * peak {
                         continue;
                     }
                     let contact = |r: &Run, y: f64| {
@@ -447,7 +456,7 @@ pub(crate) fn repair(
                             .filter_map(|s| columns.get(s))
                             .any(|c| {
                                 c.iter().any(|v| {
-                                    (v.center - r.center).abs() < 0.65
+                                    (v.center - r.center).abs() < PLATEAU_DRIFT
                                         && v.end - v.start <= width + 2.
                                 })
                             })
@@ -487,11 +496,8 @@ pub(crate) fn repair(
         parents[a] = b;
         let [mut p, mut q] = link.ends;
         if link.knee.is_none() && !solid {
-            let a = axis(link.ids[0], p);
-            let b = axis(link.ids[1], q);
-            if (b[0] - a[0]).hypot(b[1] - a[1]) <= limit + 1. {
-                (p, q) = (a, b);
-            }
+            p = axis(link.ids[0], p);
+            q = axis(link.ids[1], q);
         }
         let knee = link.knee.unwrap_or(q);
         patches.paint(p, knee, width, peak, &sample, params.weak_threshold);
@@ -499,14 +505,9 @@ pub(crate) fn repair(
     }
     for (x, (column, patch)) in columns.iter_mut().zip(&mut patches.columns).enumerate() {
         patch.retain(|y, _| limits[x].contains(y));
-        let Some((&start, _)) = patch.first_key_value() else {
-            continue;
-        };
-        let mut lo = start;
-        let mut hi = *patch
-            .last_key_value()
-            .expect("patch contains a first row")
-            .0;
+        let mut rows = patch.keys().copied();
+        let Some(mut lo) = rows.next() else { continue };
+        let mut hi = rows.next_back().unwrap_or(lo);
         let i = column.partition_point(|r| r.end < (lo - 1) as f64);
         let j = column.partition_point(|r| r.start <= (hi + 1) as f64);
         for r in &column[i..j] {

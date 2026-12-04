@@ -1,38 +1,29 @@
-use crate::{RgbImage, color::Histogram};
+use crate::{
+    RgbImage,
+    color::Histogram,
+    region::{extent, pixel_range},
+};
 
 /// Average the matching pixel centers in each column of the area's bounding box.
 pub fn trace_baseline(image: &RgbImage, area: &[[f64; 2]; 4], line: [u8; 3]) -> Vec<Vec<[f64; 2]>> {
-    let bounds = |axis: usize, limit: u32| {
-        let min = area.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
-        let max = area
-            .iter()
-            .map(|p| p[axis])
-            .fold(f64::NEG_INFINITY, f64::max);
-        let first = (min - 0.5).ceil() as u32;
-        let end = ((max - 0.5).floor() + 1.0) as u32;
-        first.min(limit)..end.min(limit)
-    };
-    let xs = bounds(0, image.width());
-    let ys = bounds(1, image.height());
-    if xs.is_empty() || ys.is_empty() {
-        return Vec::new();
-    }
+    let xs = pixel_range(extent(area, 0), image.width());
+    let ys = pixel_range(extent(area, 1), image.height());
     let mut histogram = Histogram::new();
     for y in ys.clone() {
         for x in xs.clone() {
             histogram.add(image.get_pixel(x, y).0);
         }
     }
-    let background = histogram
-        .background()
-        .expect("both pixel ranges are nonempty");
+    let Some(background) = histogram.background() else {
+        return Vec::new();
+    };
     let distance2 = |rgb: [f64; 3]| {
         rgb.iter()
             .zip(line)
             .map(|(a, b)| (a - f64::from(b)).powi(2))
             .sum::<f64>()
     };
-    let threshold2 = distance2(background) / 4.0;
+    let threshold2 = distance2(background) / 4.0; // Accept colors nearer than half the distance from the pen to paper.
     let mut parts = Vec::new();
     let mut part = Vec::new();
     for x in xs {

@@ -7,6 +7,9 @@ use crate::{
     region::{Region, extent, span},
 };
 
+const SPECK_RADIUS: f64 = 5.; // Isolated components confined to a few pixels can be specks.
+const PEN_CORE: f32 = 0.78; // Strong short profiles estimate the pen independently of faint fringes.
+const AXIS_SNAP_DEGREES: f64 = 0.5; // Shallow calibration tilt still admits sampling on source columns.
 #[derive(Debug, Clone, Copy)]
 pub struct TraceParams {
     /// Optional nominal or sampled stroke color in 8-bit sRGB.
@@ -59,98 +62,24 @@ pub struct Trace {
     pub width: f64,
 }
 
-struct AlphaMap {
-    x: u32,
-    y: u32,
-    width: usize,
-    height: usize,
-    values: Vec<f32>,
-}
-
-impl AlphaMap {
-    fn build(region: &Region<'_>, guides: &Guides, mixture: &Mixture) -> Self {
-        let width = region.xs.len();
-        let height = region.ys.len();
-        let mut values = vec![0.; width * height];
-        for ((y, row), dst) in region
-            .ys
-            .clone()
-            .zip(&region.rows)
-            .zip(values.chunks_exact_mut(width))
-        {
-            for x in row.clone() {
-                let rgb = region.image.get_pixel(x, y).0;
-                let a = mixture.alpha(rgb);
-                if a > 0. && !guides.is_ruling(x, y, rgb) {
-                    dst[(x - region.xs.start) as usize] = a;
-                }
+fn alpha_map(
+    region: &Region<'_>,
+    guides: &Guides,
+    mixture: &Mixture,
+) -> image::ImageBuffer<image::Luma<f32>, Vec<f32>> {
+    let mut map = image::ImageBuffer::new(region.xs.len() as u32, region.ys.len() as u32);
+    for (j, row) in region.rows.iter().enumerate() {
+        let y = region.ys.start + j as u32;
+        for x in row.clone() {
+            let rgb = region.image.get_pixel(x, y).0;
+            let a = mixture.alpha(rgb);
+            if a > 0. && !guides.is_ruling(x, y, rgb) {
+                map[(x - region.xs.start, j as u32)] = image::Luma([a]);
             }
         }
-        let mut map = Self {
-            x: region.xs.start,
-            y: region.ys.start,
-            width,
-            height,
-            values,
-        };
-        if guides.frame.u[0] != 0. && guides.frame.u[1] != 0. {
-            // Restore observed stroke pigment at a tilted ruling only where
-            // visible ink on opposite sides establishes a local crossing.
-            let mut restore = Vec::new();
-            for (row, y) in region.rows.iter().zip(region.ys.clone()) {
-                for x in row.clone() {
-                    let i = (x - map.x) as i64;
-                    let j = (y - map.y) as i64;
-                    if map.get(i, j) > 0. {
-                        continue;
-                    }
-                    let a = mixture.alpha(region.image.get_pixel(x, y).0);
-                    if a < 0.42 {
-                        continue;
-                    }
-                    for (dx, dy) in [
-                        (1, 0),
-                        (1, 1),
-                        (0, 1),
-                        (1, -1),
-                        (2, 1),
-                        (2, -1),
-                        (1, 2),
-                        (1, -2),
-                    ] {
-                        if (2..=4).any(|d| {
-                            map.get(i + dx * d, j + dy * d) > 0.5
-                                && map.get(i - dx * d, j - dy * d) > 0.5
-                        }) {
-                            restore.push((j as usize * width + i as usize, a));
-                            break;
-                        }
-                    }
-                }
-            }
-            for (index, a) in restore {
-                map.values[index] = a;
-            }
-        }
-        crate::legend::suppress(region, &mut map.values);
-        map
     }
-
-    fn get(&self, x: i64, y: i64) -> f32 {
-        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
-            return 0.;
-        }
-        self.values[y as usize * self.width + x as usize]
-    }
-
-    // Coordinates are relative to the center of the first source pixel.
-    fn bilinear(&self, x: f64, y: f64) -> f32 {
-        let (i, j) = (x.floor() as i64, y.floor() as i64);
-        let (fx, fy) = ((x - i as f64) as f32, (y - j as f64) as f32);
-        let top = self.get(i, j) * (1. - fx) + self.get(i + 1, j) * fx;
-        let bottom = self.get(i, j + 1) * (1. - fx) + self.get(i + 1, j + 1) * fx;
-        top * (1. - fy) + bottom * fy
-    }
+    crate::legend::suppress(region, &mut map);
+    map
 }
 
 /// Trace one line of the requested or automatically detected color inside a convex quadrilateral in boundary order.
@@ -186,59 +115,45 @@ pub fn trace(
     direction.origin = anchor.map(|v| f64::from(v) + 0.5);
     let mut guides = Guides::new(&region, direction);
     let mut lattice = guides.frame;
-    let direct = lattice.u[1].abs() <= 0.5_f64.to_radians().sin();
+    let direct = lattice.u[1].abs() <= AXIS_SNAP_DEGREES.to_radians().sin();
     if direct {
         lattice.u = [lattice.u[0].signum(), 0.];
         lattice.v = [0., lattice.v[1].signum()];
     }
-    let mut ink = stroke(&region, &lattice, &guides, params, false);
-    let contrast = ink.map_or(0., |(rgb, _)| {
-        (0..3)
-            .map(|c| (background[c] - f64::from(rgb[c])).abs())
-            .fold(0., f64::max)
-    });
+    let mut ink = stroke(&region, &lattice, &guides, params);
+    let contrast = ink.map_or(0., |(rgb, _)| crate::color::contrast(background, rgb));
     if guides.spines.restore_level(contrast) {
-        ink = stroke(&region, &lattice, &guides, params, false);
+        ink = stroke(&region, &lattice, &guides, params);
     }
-    let auto = TraceParams {
-        line_color: None,
-        ..*params
-    };
-    // A path with more filled length than observed ink can belong to a ruling.
-    // Give a second hue the same measurement, retaining the first on a tie.
-    let mut best: Option<(Trace, f64)> = None;
-    let fallback = || stroke(&region, &lattice, &guides, &auto, true);
-    let colors = [ink].into_iter().chain(std::iter::once_with(fallback));
-    for (line_color, peak) in colors.flatten() {
-        if let Some((previous, _)) = &best
-            && previous.line_color == line_color
-        {
-            break;
-        }
-        let traced = trace_color(&region, &guides, area, lattice, line_color, peak, params);
-        if traced.parts.is_empty() {
-            continue;
-        }
+    let follow = |(color, peak)| trace_color(&region, &guides, area, lattice, color, peak, params);
+    let primary = ink.map(follow).filter(|t| !t.parts.is_empty());
+    let mostly_filled = |t: &Trace| {
         let length = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
-        let total: f64 = traced
+        let total: f64 = t
             .parts
             .iter()
             .flat_map(|p| p.windows(2))
             .map(|e| length(e[0], e[1]))
             .sum();
-        let filled: f64 = traced.filled.iter().map(|&[a, b]| length(a, b)).sum();
-        let observed = total - filled;
-        if best.as_ref().is_none_or(|(_, n)| observed > *n) {
-            best = Some((traced, observed));
-        }
-        if filled <= observed {
-            break;
+        let filled: f64 = t.filled.iter().map(|&[a, b]| length(a, b)).sum();
+        filled > total - filled
+    };
+    // A supplied hue may follow a ruling, with most of its length reconstructed.
+    if params.line_color.is_some() && primary.as_ref().is_none_or(mostly_filled) {
+        let auto = TraceParams {
+            line_color: None,
+            ..*params
+        };
+        if let Some(next) = stroke(&region, &lattice, &guides, &auto)
+            && primary.as_ref().is_none_or(|t| t.line_color != next.0)
+        {
+            let alternate = follow(next);
+            if !alternate.parts.is_empty() {
+                return Ok(alternate);
+            }
         }
     }
-    if let Some((traced, _)) = best {
-        return Ok(traced);
-    }
-    Ok(Trace {
+    Ok(primary.unwrap_or_else(|| Trace {
         parts: Vec::new(),
         filled: Vec::new(),
         background,
@@ -246,7 +161,7 @@ pub fn trace(
             .line_color
             .unwrap_or(background.map(|c| c.round() as u8)),
         width: 0.,
-    })
+    }))
 }
 
 fn trace_color(
@@ -260,40 +175,40 @@ fn trace_color(
 ) -> Trace {
     let background = region.background;
     let direct = lattice.u[1] == 0.;
-    let anchor = [region.image.width() / 2, region.image.height() / 2];
+    let origin = [region.xs.start, region.ys.start];
+    let [ox, oy] = std::array::from_fn(|i| lattice.origin[i].floor() as i64 - i64::from(origin[i]));
     let params = &TraceParams {
         weak_threshold: params.weak_threshold * peak,
         strong_threshold: params.strong_threshold * peak,
         ..*params
     };
-    let map = AlphaMap::build(
+    let map = alpha_map(
         region,
         guides,
         &Mixture::new(background, line_color, params.color_tolerance),
     );
     let polygon = area.map(|p| lattice.to_axes(p));
-    let x = f64::from(map.x);
-    let y = f64::from(map.y);
-    let right = x + map.width as f64;
-    let bottom = y + map.height as f64;
+    let [x, y] = origin.map(f64::from);
+    let right = f64::from(region.xs.end);
+    let bottom = f64::from(region.ys.end);
     let bounds = [[x, y], [right, y], [right, bottom], [x, bottom]].map(|p| lattice.to_axes(p));
     let (s0, s1) = extent(&polygon, 0);
     let (b0, b1) = extent(&bounds, 0);
     let first = s0.max(b0).ceil() as i64;
+    let get = |x: i64, y: i64| {
+        map.get_pixel_checked(x as u32, y as u32)
+            .map_or(0., |v| v[0])
+    };
     let sample = |s: i64, t: i64| {
         if direct {
-            map.get(
-                s * lattice.u[0] as i64 + i64::from(anchor[0]) - i64::from(map.x),
-                t * lattice.v[1] as i64 + i64::from(anchor[1]) - i64::from(map.y),
-            )
-        } else {
-            let x = s as f64 * lattice.u[0] + t as f64 * lattice.v[0];
-            let y = s as f64 * lattice.u[1] + t as f64 * lattice.v[1];
-            map.bilinear(
-                x + f64::from(anchor[0]) - f64::from(map.x),
-                y + f64::from(anchor[1]) - f64::from(map.y),
-            )
+            return get(ox + s * lattice.u[0] as i64, oy + t * lattice.v[1] as i64);
         }
+        let x = s as f64 * lattice.u[0] + t as f64 * lattice.v[0] + ox as f64;
+        let y = s as f64 * lattice.u[1] + t as f64 * lattice.v[1] + oy as f64;
+        let (i, j) = (x.floor() as i64, y.floor() as i64);
+        let (fx, fy) = ((x - i as f64) as f32, (y - j as f64) as f32);
+        let row = |j| get(i, j) * (1. - fx) + get(i + 1, j) * fx;
+        row(j) * (1. - fy) + row(j + 1) * fy
     };
     let mut limits = Vec::new();
     let mut columns = Vec::new();
@@ -302,8 +217,7 @@ fn trace_color(
         let (b_lo, b_hi) = span(&bounds, 0, s as f64);
         let ts = lo.max(b_lo).ceil() as i64..=hi.min(b_hi).floor() as i64;
         limits.push(ts.clone());
-        let column = runs(ts.map(|t| (t, sample(s, t))), params);
-        columns.push(column);
+        columns.push(runs(ts.map(|t| (t, sample(s, t))), params));
     }
     path::exclude_boxes(&mut columns);
     // A column through an inclined dash overestimates its transverse width.
@@ -311,7 +225,7 @@ fn trace_color(
     for pair in columns.windows(2) {
         for r in pair[0]
             .iter()
-            .filter(|r| r.hi - r.lo <= 6. && r.peak >= 0.78 * peak)
+            .filter(|r| r.hi - r.lo <= crate::profile::SHORT_PROFILE && r.peak >= PEN_CORE * peak)
         {
             let slope = pair[1]
                 .iter()
@@ -322,39 +236,32 @@ fn trace_color(
             short.push(r.mass / 1_f64.hypot(slope));
         }
     }
-    let mid = short.len() / 2;
-    let pen = if short.is_empty() {
-        1.
-    } else {
-        *short.select_nth_unstable_by(mid, f64::total_cmp).1
-    }
-    .clamp(1., 5.);
+    let pen = crate::profile::median(&mut short).unwrap_or(1.).max(1.);
     let limit = params.max_gap_px.min(pen * params.max_gap_widths);
     // Only a ruling that reaches half the stroke contrast across the plot
     // can supply strong fragments along its whole length.
-    let min_depth = (0.5
-        * (0..3)
-            .map(|i| (background[i] - f64::from(line_color[i])).abs())
-            .fold(0., f64::max)) as u8;
-    path::exclude_dots(&mut columns, &limits, limit, |i, t| {
-        region
-            .nearest(&lattice, (first + i as i64) as f64, t)
-            .map_or((false, false), |(x, y, rgb)| {
-                guides.dotted(x, y, rgb, min_depth)
-            })
-    });
+    let min_depth = (0.5 * crate::color::contrast(background, line_color)) as u8;
+    path::exclude_dots(
+        &mut columns,
+        &limits,
+        limit,
+        crate::guides::dot_edge_reach(pen),
+        |i, t| {
+            region
+                .nearest(&lattice, (first + i as i64) as f64, t)
+                .map_or((false, false), |(x, y, rgb)| {
+                    guides.dotted(x, y, rgb, min_depth)
+                })
+        },
+    );
     let repairs = path::repair(&mut columns, &limits, pen, limit, params, peak, |x, y| {
         sample(first + x as i64, y)
     });
     let sample = |s: i64, t: i64| sample(s, t).max(repairs.alpha((s - first) as usize, t));
-    let costs = TraceParams {
-        gap_open: if repairs.fragmented {
-            params.gap_open / 2.
-        } else {
-            params.gap_open
-        },
-        ..*params
-    };
+    let mut costs = *params;
+    if repairs.fragmented {
+        costs.gap_open /= 2.; // Repeated interruptions reduce the cost of opening a gap.
+    }
     let selected = path::viterbi(&columns, &costs, peak);
     let width = line_width(&selected, first, sample, params);
     let mut parts = crate::vertical::polylines(
@@ -363,30 +270,15 @@ fn trace_color(
         &lattice,
         width,
         sample,
-        guides
-            .frame
-            .v
-            .iter()
-            .zip(lattice.u)
-            .map(|(a, b)| a * b)
-            .sum::<f64>(),
+        guides.frame.v[0] * lattice.u[0] + guides.frame.v[1] * lattice.u[1],
     );
-    // A speck is compact and isolated. Dots along the path have a nearby continuation.
-    let mut isolated = Vec::new();
-    for (i, p) in parts.iter().enumerate() {
-        let a = p[0];
-        let b = p[p.len() - 1];
-        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= limit + 1.;
-        let connected = i > 0 && near(parts[i - 1][parts[i - 1].len() - 1], a)
-            || i + 1 < parts.len() && near(b, parts[i + 1][0]);
-        isolated.push(
-            parts.len() > 1
-                && !connected
-                && p.iter().all(|q| (q[0] - a[0]).hypot(q[1] - a[1]) <= 5.),
-        );
+    // A component confined to a few pixels can be a speck beside the curve.
+    if parts.len() > 1 {
+        parts.retain(|p| {
+            p.iter()
+                .any(|q| (q[0] - p[0][0]).hypot(q[1] - p[0][1]) > SPECK_RADIUS)
+        });
     }
-    let mut flags = isolated.into_iter();
-    parts.retain(|_| !flags.next().expect("one flag per part"));
     let mut filled = repairs.marked(&parts, &lattice, first);
     let parts = path::join(parts, &lattice, limit, &mut filled);
     Trace {
@@ -449,6 +341,36 @@ mod tests {
         assert!(p.iter().all(|q| (q[1] - 31.).abs() <= 1.));
         assert!(!r.filled.is_empty());
         assert!(r.filled.iter().flatten().all(|q| (q[1] - 31.).abs() <= 1.));
+        Ok(())
+    }
+
+    #[test]
+    fn dashed_step_stops_short_of_both_plot_edges() -> Result<()> {
+        for grid in [None, Some(62)] {
+            let traced = sample_curve(|x, y| {
+                x <= 50 && y == 8
+                    || x >= 50 && y == 55
+                    || x == 50 && (8..=55).contains(&y) && (y - 8) % 10 < 6
+                    || Some(x) == grid && y % 5 < 2
+            })?;
+            assert_eq!(traced.parts.len(), 1);
+            let path = &traced.parts[0];
+            assert!(path[0][0] < 2. && path.last().unwrap()[0] > 97.);
+            for y in 10..54 {
+                let y = f64::from(y) + 0.5;
+                let mut crossed = false;
+                for pair in path.windows(2) {
+                    let [a, b] = [pair[0], pair[1]];
+                    if (a[1] <= y) != (b[1] <= y) {
+                        let x = a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
+                        assert!((x - 50.5).abs() <= 1., "unexpected crossing at {x}, {y}");
+                        crossed = true;
+                    }
+                }
+                assert!(crossed, "missing crossing at {y}");
+            }
+            assert!(path.iter().all(|p| (7.5..=56.5).contains(&p[1])));
+        }
         Ok(())
     }
 

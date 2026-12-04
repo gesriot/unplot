@@ -3,3 +3,5 @@
 /AGENTS.md
 /docs/PLAN.md
 /docs/tasks/
+__pycache__/
+bench/.venv/

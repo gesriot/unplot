@@ -1,0 +1,266 @@
+mod metrics;
+mod truth;
+
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Instant,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use metrics::{Measurements, measure, quantile};
+use truth::{FAMILIES, Truth};
+
+const DISTORTIONS: [&str; 5] = ["jpeg", "downscale", "blur", "noise", "rotate"];
+const COLUMNS: [&str; 6] = [
+    "Медиана, px",
+    "p95, px",
+    "Макс., px",
+    "Полнота ≤ 1 px, %",
+    "Ложные > 2 px, %",
+    "Время, мс",
+];
+
+struct Case {
+    path: PathBuf,
+    family: String,
+    tags: Vec<String>,
+    real: bool,
+    metrics: Measurements,
+    ms: f64,
+}
+
+fn run_case(path: PathBuf, real: bool) -> Result<Case> {
+    let truth = Truth::read(&path)?;
+    let image_path = path.with_file_name(&truth.image);
+    let image = unplot::load(&image_path)?;
+    ensure!(
+        [image.width(), image.height()] == truth.size,
+        "Размер {} не совпадает с эталоном",
+        image_path.display()
+    );
+    let start = Instant::now();
+    let found = unplot::trace_baseline(&image, &truth.area, truth.line.color);
+    let ms = start.elapsed().as_secs_f64() * 1000.;
+    let metrics = measure(&found, &truth.curve, truth.tolerance);
+    Ok(Case {
+        path,
+        family: truth.family,
+        tags: truth.tags,
+        real,
+        metrics,
+        ms,
+    })
+}
+
+fn read_folder(folder: &Path, real: bool, cases: &mut Vec<Case>) -> Result<()> {
+    let entries = match fs::read_dir(folder) {
+        Err(err) if real && err.kind() == io::ErrorKind::NotFound => {
+            println!(
+                "Реальный набор пропущен: папка {} отсутствует.",
+                folder.display()
+            );
+            return Ok(());
+        }
+        result => {
+            result.with_context(|| format!("Не удалось прочитать папку {}", folder.display()))?
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("Ошибка чтения папки {}", folder.display()))?
+            .path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    ensure!(
+        !paths.is_empty(),
+        "В папке {} нет эталонов JSON",
+        folder.display()
+    );
+    for path in paths {
+        let context = format!("Эталон {}", path.display());
+        cases.push(run_case(path, real).context(context)?);
+    }
+    Ok(())
+}
+
+struct Summary {
+    n: usize,
+    values: [Option<f64>; 6],
+}
+
+fn mean(values: &[f64]) -> Option<f64> {
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+}
+
+/// Distance quantiles pool the points of all images; completeness and false points are
+/// averaged per image, so that long curves (noisy signals) do not outweigh the others.
+fn summarize<'a>(cases: impl Iterator<Item = &'a Case>) -> Summary {
+    let mut ds = Vec::new();
+    let mut times = Vec::new();
+    let mut completeness = Vec::new();
+    let mut false_shares = Vec::new();
+    for case in cases {
+        let m = &case.metrics;
+        ds.extend_from_slice(&m.distances);
+        times.push(case.ms);
+        if m.samples > 0 {
+            completeness.push(100. * m.covered as f64 / m.samples as f64);
+        }
+        if !m.distances.is_empty() {
+            false_shares.push(100. * m.false_points as f64 / m.distances.len() as f64);
+        }
+    }
+    ds.sort_unstable_by(f64::total_cmp);
+    times.sort_unstable_by(f64::total_cmp);
+    Summary {
+        n: times.len(),
+        values: [
+            quantile(&ds, 0.5),
+            quantile(&ds, 0.95),
+            ds.last().copied(),
+            mean(&completeness),
+            mean(&false_shares),
+            quantile(&times, 0.5),
+        ],
+    }
+}
+
+fn print_row(label: &str, summary: Summary) {
+    print!("| {label} | {} |", summary.n);
+    for value in summary.values {
+        match value {
+            Some(v) => print!(" {v:.3} |"),
+            None => print!(" – |"),
+        }
+    }
+    println!();
+}
+
+fn distortion(case: &Case) -> Option<&'static str> {
+    DISTORTIONS.into_iter().find(|kind| {
+        case.tags.iter().any(|tag| {
+            tag.split_once('-')
+                .is_some_and(|(prefix, _)| prefix == *kind)
+        })
+    })
+}
+
+fn table(cases: &[Case]) {
+    println!("| Группа | N | {} |", COLUMNS.join(" | "));
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    let synthetic = cases.iter().filter(|c| !c.real);
+    print_row("все", summarize(synthetic.clone()));
+    for family in FAMILIES {
+        print_row(
+            family,
+            summarize(synthetic.clone().filter(|c| c.family == family)),
+        );
+    }
+    print_row(
+        "без искажений",
+        summarize(synthetic.clone().filter(|c| distortion(c).is_none())),
+    );
+    for kind in DISTORTIONS {
+        print_row(
+            kind,
+            summarize(synthetic.clone().filter(|c| distortion(c) == Some(kind))),
+        );
+    }
+    print_row(
+        "aa-off",
+        summarize(
+            synthetic
+                .clone()
+                .filter(|c| c.tags.iter().any(|t| t == "aa-off")),
+        ),
+    );
+    print_row(
+        "legend/text",
+        summarize(synthetic.filter(|c| c.tags.iter().any(|t| t == "legend" || t == "text"))),
+    );
+    if cases.iter().any(|c| c.real) {
+        print_row("реальные", summarize(cases.iter().filter(|c| c.real)));
+    }
+}
+
+fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let mut writer = csv::Writer::from_path(path)?;
+    writer.write_record(["Эталон", "Набор", "Семейство"].into_iter().chain(COLUMNS))?;
+    for case in cases {
+        let group = if case.real {
+            "реальные"
+        } else {
+            "синтетические"
+        };
+        let mut row = vec![
+            case.path.display().to_string(),
+            group.to_owned(),
+            case.family.clone(),
+        ];
+        row.extend(
+            summarize(std::iter::once(case))
+                .values
+                .map(|v| v.map_or_else(String::new, |v| v.to_string())),
+        );
+        writer.write_record(row)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let mut folders = Vec::new();
+    let mut csv = None;
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--csv" {
+            ensure!(csv.is_none(), "Параметр --csv указан дважды");
+            csv = Some(PathBuf::from(
+                args.next().context("После --csv укажите имя файла")?,
+            ));
+        } else if arg == "--help" || arg == "-h" {
+            println!("Запуск: bench [ПАПКА...] [--csv ФАЙЛ]");
+            return Ok(());
+        } else if arg.to_string_lossy().starts_with('-') {
+            bail!("Неизвестный параметр: {}", arg.to_string_lossy());
+        } else {
+            folders.push(PathBuf::from(arg));
+        }
+    }
+    if folders.is_empty() {
+        folders.push("bench/data".into());
+    }
+    let mut cases = Vec::new();
+    for folder in folders {
+        read_folder(&folder, false, &mut cases)?;
+    }
+    let real = env::var_os("UNPLOT_REAL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "../getdata/dist/truth".into());
+    read_folder(&real, true, &mut cases)?;
+    if let Some(path) = csv {
+        write_csv(&path, &cases)
+            .with_context(|| format!("Не удалось записать CSV {}", path.display()))?;
+    }
+    table(&cases);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Ошибка: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

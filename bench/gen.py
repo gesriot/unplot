@@ -1,0 +1,227 @@
+"""Render reproducible charts and their pixel-space polylines."""
+import argparse
+import json
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+
+import matplotlib
+import numpy as np
+from PIL import Image, ImageFilter
+
+matplotlib.use("Agg")
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from matplotlib.ticker import FuncFormatter
+
+FAMILIES = ("smooth", "step", "noisy", "spiky", "monotone", "polyline")
+COLORS = (*matplotlib.color_sequences["tab10"], (0, 0, 0), (.12, .18, .23), (.2, .09, .1))
+
+
+def signal(family, rng, span):
+    """Return explicit vertices in normalized axis coordinates."""
+    if family == "step":
+        n = rng.integers(10, min(300, int(span / 2)) + 1)
+        narrow = rng.random(n) < .22
+        narrow[0], narrow[-1] = True, False
+        widths = rng.uniform(1, 3, n)
+        wide = rng.uniform(.4, 3, (~narrow).sum())
+        widths[~narrow] = wide * ((span - widths[narrow].sum()) / wide.sum())
+        edges = np.r_[0, np.cumsum(widths)] / span
+        x = np.repeat(edges, 2)[1:-1]
+        y = np.repeat(rng.uniform(-1, 1, n), 2)
+    elif family == "spiky":
+        peaks = np.sort(rng.choice(np.arange(12, int(span) - 12, 12), rng.integers(3, 12), replace=False))
+        half_width = rng.uniform(.7, 4, len(peaks))
+        x = np.r_[0, np.column_stack((peaks - half_width, peaks, peaks + half_width)).ravel() / span, 1]
+        y = .14 * np.sin(7 * x)
+        y[2:-1:3] += rng.uniform(.5, 1.5, len(peaks)) * rng.choice([-1, 1], len(peaks))
+    else:
+        count = {"smooth": max(64, int(span / 8)), "noisy": math.ceil(span * 3),
+                 "monotone": max(48, int(span / 10)), "polyline": rng.integers(5, 17)}[family]
+        x = np.linspace(0, 1, count)
+        if family == "smooth":
+            y = rng.uniform(-1, 1) * x
+            for _ in range(rng.integers(2, 5)):
+                y += rng.uniform(.3, 1) * np.sin(rng.uniform(3, 19) * x + rng.uniform(0, 6))
+        elif family == "noisy":
+            y = .35 * np.sin(9 * x) + rng.normal(0, rng.uniform(.07, .25), count)
+        elif family == "monotone":
+            k = rng.uniform(2, 7)
+            y = (np.expm1(k * x), np.log1p(k * x), 1 / (1 + np.exp(-k * (2 * x - 1))))[rng.integers(3)]
+        else:
+            x[1:-1] = np.sort(rng.uniform(.01, .99, count - 2))
+            y = rng.uniform(-1, 1, count)
+    return x, .06 + .88 * (y - y.min()) / np.ptp(y)
+
+
+def area_resize(image, size):
+    # Integrate piecewise-constant source pixels between destination cell edges.
+    values = np.asarray(image).astype(float)
+    for axis, length in enumerate(reversed(size)):
+        rows = values.swapaxes(0, axis)
+        edges = np.linspace(0, len(rows), length + 1)
+        idx = edges.astype(int)
+        integral = np.concatenate((np.zeros_like(rows[:1]), rows.cumsum(axis=0)))
+        samples = integral[idx] + (edges - idx)[:, None, None] * rows[np.minimum(idx, len(rows) - 1)]
+        values = (np.diff(samples, axis=0) * (length / len(rows))).swapaxes(0, axis)
+    return Image.fromarray(np.rint(values).astype(np.uint8))
+
+
+def distort(image, kind, rng, tags):
+    """Return the raster and the forward affine map in pixel-edge coordinates."""
+    matrix = np.eye(2)
+    offset = np.zeros(2)
+    if kind == "downscale":
+        factor = round(rng.uniform(.5, .9), 3)
+        size = tuple(round(s * factor) for s in image.size)
+        matrix = np.diag(np.array(size) / image.size)
+        image = area_resize(image, size)
+        tags.append(f"downscale-{factor:g}")
+    elif kind == "rotate":
+        angle = round(rng.uniform(.2, 2) * rng.choice([-1, 1]), 3)
+        a = math.radians(angle)
+        matrix = np.array([[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]])
+        center = np.array(image.size) / 2
+        offset = center - matrix @ center
+        image = image.rotate(angle, Image.Resampling.BILINEAR, fillcolor="white")
+        tags.append(f"rotate-{angle:g}")
+    elif kind == "blur":
+        sigma = round(rng.uniform(.3, 1), 2)
+        image = image.filter(ImageFilter.GaussianBlur(sigma))
+        tags.append(f"blur-{sigma:g}")
+    elif kind == "noise":
+        sigma = round(rng.uniform(2, 8), 2)
+        noise = rng.normal(0, sigma, (image.height, image.width, 1))
+        image = Image.fromarray(np.clip(np.rint(np.asarray(image) + noise), 0, 255).astype(np.uint8))
+        tags.append(f"noise-{sigma:g}")
+    return image, matrix, offset
+
+
+def generate(out, seed, index):
+    rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
+    family = FAMILIES[(index - 1) % len(FAMILIES)]
+    width = int(rng.integers(500, 1801))
+    height = round(width * rng.uniform(.45, .8))
+    dpi = int(rng.integers(72, 201))
+    fig = Figure(figsize=np.nextafter(np.array([width, height]) / dpi, np.inf), dpi=dpi)
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
+    fig.subplots_adjust(left=max(.09, 58 / width), right=.965,
+                        bottom=max(.12, 43 / height), top=min(.91, 1 - 28 / height))
+    tags = []
+    x_format = rng.choice(["number", "time", "datetime"], p=[.55, .25, .2])
+    x0 = {"number": -12, "time": 42480, "datetime": 1764547200}[x_format]
+    dx = {"number": 125, "time": 270, "datetime": 4 * 86400}[x_format]
+    ax.set_xlim(x0, x0 + dx)
+    if x_format != "number":
+        tags.append(x_format + "-x")
+        fmt = "%H:%M:%S" if x_format == "time" else "%d.%m %H:%M"
+        tick_step = 60 if x_format == "time" else 86400
+        ax.set_xticks(x0 + np.arange(4) * tick_step + tick_step // 2)
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: datetime.fromtimestamp(x, timezone.utc).strftime(fmt)))
+    log_y = rng.random() < .25
+    if log_y:
+        tags.append("log-y")
+        ax.set_yscale("log")
+        ax.set_ylim(.6, 180)
+    else:
+        ax.set_ylim(-1.2, 5.4)
+    span = ax.bbox.width * .98
+    x, y = signal(family, rng, span)
+    x = x0 + (.01 + .98 * x) * dx
+    low, high = ax.get_ylim()
+    y = low * (high / low) ** y if log_y else low + y * (high - low)
+    rgb = np.rint(np.array(COLORS[rng.integers(len(COLORS))]) * 255).astype(int)
+    line_width = rng.uniform(.5, 3)
+    aa = rng.random() >= .2
+    if not aa:
+        tags.append("aa-off")
+    grid = rng.choice(["none", "solid", "dotted"])
+    if grid != "none":
+        tags.append("grid-" + grid)
+        ax.grid(color="#d8d8d8", linewidth=.7 * 72 / dpi, linestyle=grid)
+    ax.set_axisbelow(True)
+    ax.plot(x, y, color=rgb / 255, linewidth=line_width * 72 / dpi, snap=False,
+            antialiased=aa, solid_capstyle="butt", solid_joinstyle="round", label="Измерение")
+    font = 11 * 72 / dpi
+    ax.set_title("Результаты измерений", fontsize=font * 1.24, pad=4 * 72 / dpi)
+    ax.set_xlabel("Координата" if x_format == "number" else "Время", fontsize=font)
+    ax.set_ylabel("Значение", fontsize=font)
+    ax.tick_params(which="both", labelsize=font * .86, length=3 * 72 / dpi, pad=2 * 72 / dpi)
+    for spine in ax.spines.values():
+        spine.set_linewidth(1 * 72 / dpi)
+    label = rng.choice(["none", "legend", "text"], p=[.68, .17, .15])
+    if label == "legend":
+        ax.legend(loc="upper right", fontsize=font)
+    elif label == "text":
+        ax.text(.25, .62, "Участок 2", color=rgb / 255, transform=ax.transAxes, fontsize=font)
+    if label != "none":
+        tags.append(label)
+    fig.canvas.draw()
+    image = Image.fromarray(np.asarray(fig.canvas.buffer_rgba())).convert("RGB")
+    if image.size != (width, height):
+        raise ValueError(f"Неверный размер холста: {image.size}")
+
+    kind = rng.choice(["clean", "jpeg", "downscale", "blur", "noise", "rotate"], p=[.4, .12, .12, .12, .12, .12])
+    image, matrix, offset = distort(image, kind, rng, tags)
+
+    def pixels(display):
+        top_left = np.asarray(display) * [1, -1] + [0, height]
+        return (top_left @ matrix.T + offset).tolist()
+
+    def at(x_value, y_value):
+        return pixels(ax.transData.transform([x_value, y_value]))
+
+    xt = [float(t) for t in ax.get_xticks() if x0 <= t <= x0 + dx]
+    yt = [float(t) for t in ax.get_yticks() if low <= t <= high]
+    # 1 px inside the frame line centers: no pixel touched by the 1 px frame is in the area.
+    l, b, r, t = ax.bbox.extents + [1, 1, -1, -1]
+    name = f"{index:04d}"
+    suffix = ".jpg" if kind == "jpeg" else ".png"
+    options = {}
+    if kind == "jpeg":
+        quality = int(rng.integers(30, 96))
+        tags.append(f"jpeg-{quality}")
+        options["quality"] = quality
+    truth = {
+        "format": 1, "image": name + suffix, "size": list(image.size), "family": family, "tags": tags,
+        "line": {"color": rgb.tolist(), "width": line_width * math.sqrt(np.linalg.det(matrix))},
+        "calibration": {
+            "origin": {"px": at(xt[0], yt[0]), "x": xt[0], "y": yt[0]},
+            "x_max": {"px": at(xt[-1], yt[0]), "x": xt[-1]},
+            "y_max": {"px": at(xt[0], yt[-1]), "y": yt[-1]},
+            "x_axis": {"scale": "linear", "format": x_format},
+            "y_axis": {"scale": "log" if log_y else "linear", "format": "number"},
+        },
+        "area": pixels([[l, t], [r, t], [r, b], [l, b]]),
+        "curve": [pixels(ax.transData.transform(np.column_stack((x, y))))],
+        "tolerance": 0.0, "params": {"seed": seed, "index": index, "dpi": dpi},
+    }
+    image.save(out / truth["image"], **options)
+    (out / (name + ".json")).write_text(json.dumps(truth, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+    fig.clear()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Набор графиков с пиксельными эталонами")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data")
+    parser.add_argument("--count", type=int, default=240)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--check", action="store_true", help="проверить существующий набор")
+    args = parser.parse_args()
+    if args.check:
+        from check import check
+        check(args.out)
+    else:
+        if args.count < 1 or args.seed < 0:
+            parser.error("Количество должно быть положительным, зерно – неотрицательным")
+        args.out.mkdir(parents=True, exist_ok=True)
+        matplotlib.rcParams["path.simplify"] = False
+        for index in range(1, args.count + 1):
+            generate(args.out, args.seed, index)
+        print(f"Записано графиков: {args.count}")
+
+
+if __name__ == "__main__":
+    main()

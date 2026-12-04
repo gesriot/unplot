@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Unplot</title>
+  <link rel="stylesheet" href="ui.css">
+  <script defer src="ui.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><h1>Unplot</h1><span>Оцифровка графиков</span></div>
+    <span id="filename"></span>
+    <button data-command="open">Открыть…</button>
+    <button data-command="paste">Вставить</button>
+  </header>
+  <main>
+    <div id="stage">
+      <canvas tabindex="0" aria-label="Просмотр картинки"></canvas>
+      <section id="empty">
+        <h2>Перетащите картинку с графиком</h2>
+        <p>или вставьте из буфера обмена (<span id="paste-key"></span>)</p>
+        <button class="primary" data-command="open">Открыть…</button>
+        <small>PNG · JPEG · BMP · GIF · TIFF · WebP</small>
+      </section>
+      <div id="loading" role="status" hidden>Загрузка…</div>
+      <div id="error" role="alert" hidden><span id="message"></span><button id="dismiss">Закрыть</button></div>
+    </div>
+    <footer><span id="position">X –　 Y –</span><span id="status-scale">–</span></footer>
+  </main>
+  <aside>
+    <h2>Картинка</h2>
+    <dl>
+      <dt>Имя</dt><dd id="name">–</dd>
+      <dt>Размер</dt><dd id="size">–</dd>
+      <dt>Масштаб</dt><dd id="scale">–</dd>
+    </dl>
+    <div class="controls"><button id="fit" disabled>Вписать</button><button id="actual" disabled>100 %</button></div>
+    <p class="hint">Масштаб – щипок, <span id="wheel-key"></span> + колесо или клавиши + и −.</p>
+    <p class="hint">Сдвиг – прокрутка или перетаскивание с пробелом либо средней кнопкой мыши.</p>
+  </aside>
+</body>
+</html>

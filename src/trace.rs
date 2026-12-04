@@ -204,20 +204,39 @@ pub fn trace(
         line_color: None,
         ..*params
     };
-    // A nominal hue may be completely lost in compression. A long level can
-    // also have lost the first vote to a tinted ruling and left no usable path.
-    for attempt in 0..2 {
-        let color = if attempt == 0 {
-            ink
-        } else {
-            stroke(&region, &lattice, &guides, &auto, true)
-        };
-        if let Some((line_color, peak)) = color {
-            let traced = trace_color(&region, &guides, area, lattice, line_color, peak, params);
-            if !traced.parts.is_empty() {
-                return Ok(traced);
-            }
+    // A path with more filled length than observed ink can belong to a ruling.
+    // Give a second hue the same measurement, retaining the first on a tie.
+    let mut best: Option<(Trace, f64)> = None;
+    let fallback = || stroke(&region, &lattice, &guides, &auto, true);
+    let colors = [ink].into_iter().chain(std::iter::once_with(fallback));
+    for (line_color, peak) in colors.flatten() {
+        if let Some((previous, _)) = &best
+            && previous.line_color == line_color
+        {
+            break;
         }
+        let traced = trace_color(&region, &guides, area, lattice, line_color, peak, params);
+        if traced.parts.is_empty() {
+            continue;
+        }
+        let length = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+        let total: f64 = traced
+            .parts
+            .iter()
+            .flat_map(|p| p.windows(2))
+            .map(|e| length(e[0], e[1]))
+            .sum();
+        let filled: f64 = traced.filled.iter().map(|&[a, b]| length(a, b)).sum();
+        let observed = total - filled;
+        if best.as_ref().is_none_or(|(_, n)| observed > *n) {
+            best = Some((traced, observed));
+        }
+        if filled <= observed {
+            break;
+        }
+    }
+    if let Some((traced, _)) = best {
+        return Ok(traced);
     }
     Ok(Trace {
         parts: Vec::new(),
@@ -311,6 +330,19 @@ fn trace_color(
     }
     .clamp(1., 5.);
     let limit = params.max_gap_px.min(pen * params.max_gap_widths);
+    // Only a ruling that reaches half the stroke contrast across the plot
+    // can supply strong fragments along its whole length.
+    let min_depth = (0.5
+        * (0..3)
+            .map(|i| (background[i] - f64::from(line_color[i])).abs())
+            .fold(0., f64::max)) as u8;
+    path::exclude_dots(&mut columns, &limits, limit, |i, t| {
+        region
+            .nearest(&lattice, (first + i as i64) as f64, t)
+            .map_or((false, false), |(x, y, rgb)| {
+                guides.dotted(x, y, rgb, min_depth)
+            })
+    });
     let repairs = path::repair(&mut columns, &limits, pen, limit, params, peak, |x, y| {
         sample(first + x as i64, y)
     });
@@ -395,6 +427,94 @@ mod tests {
             &[[0., 0.], [100., 0.], [100., 64.], [0., 64.]],
             &params(),
         )?)
+    }
+
+    #[test]
+    fn dashed_level_crosses_full_height_dotted_guide() -> Result<()> {
+        check_dotted_crossing(6, 10, false)
+    }
+
+    #[test]
+    fn dotted_level_crosses_full_height_dotted_guide() -> Result<()> {
+        check_dotted_crossing(2, 5, true)
+    }
+
+    fn check_dotted_crossing(on: u32, period: u32, thick: bool) -> Result<()> {
+        let r = sample_curve(|x, y| {
+            x % period < on && (y == 30 || thick && y == 31) || (48..50).contains(&x) && y % 5 < 2
+        })?;
+        assert_eq!(r.parts.len(), 1);
+        let p = &r.parts[0];
+        assert!(p[0][0] < 2. && p[p.len() - 1][0] > 94.);
+        assert!(p.iter().all(|q| (q[1] - 31.).abs() <= 1.));
+        assert!(!r.filled.is_empty());
+        assert!(r.filled.iter().flatten().all(|q| (q[1] - 31.).abs() <= 1.));
+        Ok(())
+    }
+
+    #[test]
+    fn dashes_with_longer_spacing_do_not_form_a_ruling() -> Result<()> {
+        let r = sample_curve(|x, y| y == 30 && x % 10 < 6 || (48..50).contains(&x) && y % 15 < 7)?;
+        assert_eq!(r.parts.len(), 1);
+        assert!(r.parts[0].iter().all(|q| (q[1] - 30.5).abs() <= 1.));
+        Ok(())
+    }
+
+    #[test]
+    fn nearby_dotted_level_does_not_displace_solid_step() -> Result<()> {
+        let r = sample_curve(|x, y| {
+            (29..=30).contains(&y) && x % 6 < 4
+                || y == if x < 45 { 34 } else { 12 }
+                || x == 45 && (12..=34).contains(&y)
+        })?;
+        assert_eq!(r.parts.len(), 1);
+        assert!(
+            r.parts[0].iter().all(|&[x, y]| (x - 45.5).abs() < 1.
+                || (y - if x < 45. { 34.5 } else { 12.5 }).abs() < 1.)
+        );
+        assert!(r.filled.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dashed_level_between_rows_of_same_color_dots() -> Result<()> {
+        let r = sample_curve(|x, y| {
+            (y == 30 && x % 11 < 7) || (x % 19 == 8 && y % 5 < 2) || (y % 17 == 4 && x % 5 < 2)
+        })?;
+        assert_eq!(r.parts.len(), 1);
+        let points = &r.parts[0];
+        assert!(points[0][0] < 3. && points[points.len() - 1][0] > 94.);
+        assert!(points.iter().all(|q| (q[1] - 30.5).abs() < 1.));
+        Ok(())
+    }
+
+    #[test]
+    fn filled_grid_color_hint_retries_the_curve_color() -> Result<()> {
+        let grid = [110, 168, 200];
+        let line = [230, 80, 25];
+        let im = RgbImage::from_fn(136, 82, |x, y| {
+            Rgb(if y == 20 + x / 5 {
+                line
+            } else if (y == 65 && x % 5 < 2) || (x == 58 && y % 5 < 2) {
+                grid
+            } else {
+                [255; 3]
+            })
+        });
+        let f = Frame::new([0., 82.], [136., 82.], [0., 0.])?;
+        let r = trace(
+            &im,
+            &f,
+            &[[0., 0.], [136., 0.], [136., 82.], [0., 82.]],
+            &TraceParams {
+                line_color: Some(grid),
+                ..params()
+            },
+        )?;
+        assert_eq!(r.line_color, line);
+        assert_eq!(r.parts.len(), 1);
+        assert!(r.parts[0].len() >= 130);
+        Ok(())
     }
 
     #[test]

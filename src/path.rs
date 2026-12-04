@@ -128,7 +128,11 @@ fn root(parents: &mut [usize], mut i: usize) -> usize {
 
 // Connect observed 8-neighbors first. Two sides of a solid peak or a glyph
 // usually already belong to one component and need no invented shortcut.
-fn components(columns: &[Vec<Run>], offsets: &[usize]) -> Vec<usize> {
+fn components(columns: &[Vec<Run>]) -> (Vec<usize>, Vec<usize>) {
+    let mut offsets = vec![0];
+    for c in columns {
+        offsets.push(offsets.last().copied().unwrap_or(0) + c.len());
+    }
     let mut ids: Vec<_> = (0..*offsets.last().expect("offsets include the end")).collect();
     for i in 1..columns.len() {
         let previous = &columns[i - 1];
@@ -150,7 +154,53 @@ fn components(columns: &[Vec<Run>], offsets: &[usize]) -> Vec<usize> {
     for i in 0..ids.len() {
         ids[i] = root(&mut ids, i);
     }
-    ids
+    (offsets, ids)
+}
+
+pub(crate) fn exclude_dots(
+    columns: &mut [Vec<Run>],
+    limits: &[std::ops::RangeInclusive<i64>],
+    limit: f64,
+    dot: impl Fn(usize, f64) -> (bool, bool),
+) {
+    // A train of short runs reaching both edges is also visible directly in
+    // the sampling column. Leave a hole for the curve to cross on its own slope.
+    for (c, range) in columns.iter_mut().zip(limits) {
+        let edge = limit.min(0.03 * (*range.end() - *range.start()) as f64);
+        if c.len() >= 5
+            && c[0].start <= *range.start() as f64 + edge
+            && c[c.len() - 1].end >= *range.end() as f64 - edge
+            && c.windows(2).all(|p| p[1].start - p[0].end <= limit)
+        {
+            c.retain(|r| r.end - r.start > 12.);
+        }
+    }
+    // On a measured ruling, keep each crossing component and drop detached dots.
+    let (offsets, ids) = components(columns);
+    let mut flags = vec![(true, true); ids.len()];
+    let mut support = vec![0; ids.len()];
+    for (i, c) in columns.iter().enumerate() {
+        for (j, r) in c.iter().enumerate() {
+            let (grid, level) = dot(i, r.center);
+            let id = ids[offsets[i] + j];
+            let f = &mut flags[id];
+            f.0 &= grid && r.end - r.start <= 12.;
+            f.1 &= (level || grid) && r.end - r.start <= 12.;
+            support[id] += usize::from(!grid && !level);
+        }
+    }
+    let evidence = offsets
+        .windows(2)
+        .filter(|w| ids[w[0]..w[1]].iter().any(|&id| support[id] >= 12))
+        .count();
+    let alternative = evidence * 2 > columns.len();
+    for (i, c) in columns.iter_mut().enumerate() {
+        let mut group = ids[offsets[i]..offsets[i + 1]].iter();
+        c.retain(|_| {
+            let (grid, level) = flags[*group.next().expect("one component per run")];
+            !(grid || level && alternative)
+        });
+    }
 }
 
 pub(crate) struct Repairs {
@@ -261,11 +311,7 @@ pub(crate) fn repair(
     if limit <= 0. {
         return patches;
     }
-    let mut offsets = vec![0];
-    for c in columns.iter() {
-        offsets.push(offsets.last().copied().unwrap_or(0) + c.len());
-    }
-    let ids = components(columns, &offsets);
+    let (offsets, ids) = components(columns);
     let mut moments = vec![[0.; 6]; ids.len()];
     let mut bounds = vec![(usize::MAX, 0); ids.len()];
     for (i, col) in columns.iter().enumerate() {
@@ -329,10 +375,7 @@ pub(crate) fn repair(
     };
     let mut links = Vec::new();
     for (i, col) in columns.iter().enumerate() {
-        let inside = col.first().zip(col.last()).is_some_and(|(a, b)| {
-            b.end - a.start < 0.88 * (*limits[i].end() - *limits[i].start()) as f64
-        });
-        let repeated = perforated || (!solid && inside && comb(col));
+        let repeated = perforated || (!solid && comb(col));
         let joins_plateau = (0..col.len()).any(|k| {
             let id = ids[offsets[i] + k];
             large(id) && (i == bounds[id].0 || i == bounds[id].1)
@@ -507,37 +550,9 @@ pub(crate) fn join(
             let [a, b] = [frame.to_axes(p), frame.to_axes(q)];
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             if dx >= 0. && dx.hypot(dy) <= limit + 1. {
-                let direction = |p: Point, q: Point| {
-                    let [p, q] = [frame.to_axes(p), frame.to_axes(q)];
-                    [(q[0] - p[0]).abs(), (q[1] - p[1]).abs()]
-                };
-                let knee = left
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .zip(part.get(1))
-                    .and_then(|(&u, &v)| {
-                        let [x, y] = direction(u, p);
-                        let [xx, yy] = direction(q, v);
-                        if y < 0.2 * x && xx < 0.2 * yy {
-                            Some([b[0], a[1]])
-                        } else if x < 0.2 * y && yy < 0.2 * xx {
-                            Some([a[0], b[1]])
-                        } else {
-                            None
-                        }
-                    });
-                if knee.is_none() || dx + dy.abs() <= limit + 1. {
-                    if let Some(k) = knee.filter(|&k| k != a && k != b) {
-                        let k = frame.to_pixel(k);
-                        filled.extend([[p, k], [k, q]]);
-                        left.push(k);
-                    } else {
-                        filled.push([p, q]);
-                    }
-                    left.extend(part);
-                    continue;
-                }
+                filled.push([p, q]);
+                left.extend(part);
+                continue;
             }
         }
         joined.push(part);

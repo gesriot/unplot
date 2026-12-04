@@ -123,8 +123,90 @@ struct Axis {
     mask: Vec<(Shade, u8)>,
     profile: Vec<(Shade, u8)>,
     straight: Vec<bool>,
+    dots: Vec<(Shade, u8, bool)>,
     bands: Vec<Band>,
     members: Vec<bool>,
+}
+
+fn dotted_profile(
+    first: i64,
+    count: usize,
+    along: [f64; 2],
+    sample: &impl Fn(f64, f64) -> Option<[u8; 3]>,
+    bg: [u8; 3],
+) -> Vec<(Shade, u8, bool)> {
+    let span = along[1] - along[0];
+    if span < (2 * SAMPLES) as f64 {
+        return vec![(Shade::default(), 0, false); count];
+    }
+    // A dotted ruling alternates ink and paper almost from edge to edge.
+    // Parallel horizontal rulings also share the phase of their dots.
+    let margin = (0.01 * span).clamp(2., 12.);
+    let mut dots = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut cores = [Shade::default(); BLOCKS];
+        let mut bits = 0_u128;
+        let mut hits = 0;
+        for (k, core) in cores.iter_mut().enumerate() {
+            let start = along[0]
+                + margin
+                + (span - SAMPLES as f64 - 2. * margin).max(0.) * k as f64 / (BLOCKS - 1) as f64;
+            let values: [Shade; SAMPLES] = std::array::from_fn(|j| {
+                sample(first as f64 + i as f64, start + j as f64)
+                    .map(|rgb| Shade::new(rgb, bg))
+                    .unwrap_or_default()
+            });
+            let high = *values
+                .iter()
+                .max_by_key(|s| s.depth)
+                .expect("a sample window has pixels");
+            let low = values.iter().map(|v| v.depth).min().unwrap_or(0);
+            let mid = low + (high.depth - low) / 2;
+            let transitions = values
+                .windows(2)
+                .filter(|v| (v[0].depth > mid) != (v[1].depth > mid))
+                .count();
+            if transitions >= 2
+                && high.depth >= MIN_INK
+                && u16::from(low) * 3 < u16::from(high.depth) * 2
+            {
+                *core = high;
+                hits += 1;
+                for (j, v) in values.iter().enumerate() {
+                    if v.depth > mid {
+                        bits |= 1 << (k * SAMPLES + j);
+                    }
+                }
+            } else if k + 1 - hits > 1 {
+                break;
+            }
+        }
+        let (core, weakest) =
+            if hits >= BLOCKS - 1 && cores[0].depth > 0 && cores[BLOCKS - 1].depth > 0 {
+                cores.sort_unstable_by_key(|s| s.depth);
+                (cores[BLOCKS - 2], cores[BLOCKS - hits].depth)
+            } else {
+                (Shade::default(), 0)
+            };
+        dots.push((core, weakest, bits));
+    }
+    for group in dots.chunk_by_mut(|a, b| (a.0.depth > 0) == (b.0.depth > 0)) {
+        if group.len() > MAX_WIDTH + DRIFT {
+            group.fill((Shade::default(), 0, 0));
+        }
+    }
+    dots.iter()
+        .enumerate()
+        .map(|(i, &(core, weakest, bits))| {
+            let parallel = core.depth > 0
+                && dots.iter().enumerate().any(|(j, &(other, _, pattern))| {
+                    i.abs_diff(j) > MAX_WIDTH
+                        && other.depth > 0
+                        && (bits ^ pattern).count_ones() * 5 < (bits | pattern).count_ones()
+                });
+            (core, weakest, parallel)
+        })
+        .collect()
 }
 
 impl Axis {
@@ -137,6 +219,7 @@ impl Axis {
     ) -> Self {
         let first = range[0].floor() as i64;
         let count = (range[1].ceil() as i64 - first + 1) as usize;
+        let dots = dotted_profile(first, count, along, &sample, bg);
         let mut profile = vec![[Shade::default(); BLOCKS]; count];
         let mut floors = vec![0; count];
         for (i, blocks) in profile.iter_mut().enumerate() {
@@ -246,6 +329,7 @@ impl Axis {
             first,
             profile,
             straight,
+            dots,
             mask: vec![(Shade::default(), 0); count],
             bands,
             members,
@@ -397,6 +481,23 @@ impl Guides {
                     .copied()
                     .unwrap_or(false)
             })
+    }
+    // The unpaired horizontal candidate may itself be a constant dotted signal.
+    pub(crate) fn dotted(&self, x: u32, y: u32, rgb: [u8; 3], min_depth: u8) -> (bool, bool) {
+        let at = |a: &Axis, q: f64| {
+            let j = (q.round() as i64 - a.first) as usize;
+            a.dots
+                .get(j.saturating_sub(1)..(j.saturating_add(2)).min(a.dots.len()))
+                .unwrap_or_default()
+                .iter()
+                .fold((false, false), |(hit, paired), &(shade, weakest, p)| {
+                    let m = weakest >= min_depth && shade.matches(rgb, self.bg, 0);
+                    (hit || m, paired || m && p)
+                })
+        };
+        let [s, t] = self.frame.to_axes([f64::from(x) + 0.5, f64::from(y) + 0.5]);
+        let (row, paired) = at(&self.rows, t);
+        (at(&self.cols, s).0 || paired, row)
     }
     pub(crate) fn is_ruling(&self, x: u32, y: u32, rgb: [u8; 3]) -> bool {
         let [s, t] = self.frame.to_axes([f64::from(x) + 0.5, f64::from(y) + 0.5]);

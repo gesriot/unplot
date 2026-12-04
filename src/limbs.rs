@@ -102,15 +102,165 @@ fn centerline(rows: &mut [Point], from: f64, to: f64, drift: f64) -> Option<Vec<
     )
 }
 
+// Fit X as a function of Y through the interior of a straight stroke.
+// The intercept is expressed at the mean ordinate to avoid cancellation.
+fn straight(rows: &[Point]) -> Option<(Point, f64)> {
+    if rows.len() < 4 {
+        return None;
+    }
+    let n = rows.len() as f64;
+    let mean = rows
+        .iter()
+        .fold([0., 0.], |[x, y], p| [x + p[0], y + p[1]])
+        .map(|sum| sum / n);
+    let slope = rows
+        .iter()
+        .map(|p| (p[0] - mean[0]) * (p[1] - mean[1]))
+        .sum::<f64>()
+        / rows.iter().map(|p| (p[1] - mean[1]).powi(2)).sum::<f64>();
+    let errors = rows
+        .iter()
+        .filter(|p| (p[0] - mean[0] - slope * (p[1] - mean[1])).abs() > 0.60)
+        .count();
+    let end = (rows.len() / 16).clamp(1, 8);
+    let biased = [&rows[..end], &rows[rows.len() - end..]]
+        .iter()
+        .any(|band| {
+            band.iter()
+                .map(|p| p[0] - mean[0] - slope * (p[1] - mean[1]))
+                .sum::<f64>()
+                .abs()
+                > 0.42 * end as f64
+        });
+    (errors * 16 <= rows.len() && !biased).then_some((mean, slope))
+}
+
+fn at((p, slope): (Point, f64), y: f64) -> Point {
+    [p[0] + slope * (y - p[1]), y]
+}
+
+// Intersect X(Y) on the limb with Y(X) on the incident baseline.
+fn foot(line: (Point, f64), ([x, y], slope): (Point, f64)) -> Point {
+    let denom = 1. - slope * line.1;
+    if denom.abs() < 0.25 {
+        return at(line, y);
+    }
+    let offset = (at(line, y)[0] - x) / denom;
+    [x + offset, y + slope * offset]
+}
+
+// A tilted stroke translates a single transverse section across successive
+// rows. This also works at an open end where there is no adjoining plateau.
+fn slope(
+    runs: &[Run],
+    first: i64,
+    levels: [Option<(Point, f64)>; 2],
+    width: f64,
+    sample: &impl Fn(i64, i64) -> f32,
+) -> Option<[Point; 2]> {
+    if runs.len() < 3 {
+        return None;
+    }
+    let last = runs.last()?;
+    let sign = (last.center - runs[0].center).signum();
+    if runs
+        .windows(2)
+        .any(|w| (w[1].center - w[0].center) * sign < -width)
+    {
+        return None;
+    }
+    let bottom = runs.iter().map(|r| r.lo).fold(f64::INFINITY, f64::min) + width / 2.;
+    let top = runs.iter().map(|r| r.hi).fold(f64::NEG_INFINITY, f64::max) - width / 2.;
+    let [a, b] = if sign > 0. {
+        [bottom, top]
+    } else {
+        [top, bottom]
+    };
+    let a = levels[0].map_or(a, |(p, _)| p[1]);
+    let b = levels[1].map_or(b, |(p, _)| p[1]);
+    if sign * (b - a) < 6. * width.max(1.) {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for y in a.min(b).ceil() as i64..=a.max(b).floor() as i64 {
+        let u = (y as f64 - a) / (b - a);
+        if !(0.10..=0.90).contains(&u) {
+            continue;
+        }
+        let mut mass = 0.;
+        let mut moment = 0.;
+        for (j, r) in runs.iter().enumerate() {
+            if r.start - 1. <= y as f64 && y as f64 <= r.end + 1. {
+                let x = first + j as i64;
+                let w = f64::from(sample(x, y));
+                mass += w;
+                moment += w * x as f64;
+            }
+        }
+        if mass < 0.15 || mass > 2. * width.max(1.) + 1.5 {
+            return None;
+        }
+        rows.push([moment / mass, y as f64]);
+    }
+    let line = straight(&rows)?;
+    let ends = [
+        levels[0].map_or(at(line, a), |base| foot(line, base)),
+        levels[1].map_or(at(line, b), |base| foot(line, base)),
+    ];
+    let dx = ends[1][0] - ends[0][0];
+    let margin = width.max(1.);
+    (dx > 1.2
+        && ends[0][0] >= first as f64 - margin
+        && ends[1][0] <= first as f64 + runs.len() as f64 - 1. + margin)
+        .then_some(ends)
+}
+
+// A reversal of the column centers separates two incident straight limbs.
+pub(crate) fn slopes(
+    runs: &[Run],
+    first: i64,
+    ends: [Option<(Point, f64)>; 2],
+    width: f64,
+    sample: &impl Fn(i64, i64) -> f32,
+) -> Option<Vec<Point>> {
+    let turn = runs
+        .windows(3)
+        .position(|w| (w[1].center - w[0].center) * (w[1].center - w[2].center) > 0.);
+    let Some(mid) = turn.map(|j| j + 1) else {
+        return slope(runs, first, ends, width, sample).map(Vec::from);
+    };
+    let [a, u] = slope(&runs[..=mid], first, [ends[0], None], width, sample)?;
+    let [v, b] = slope(
+        &runs[mid..],
+        first + mid as i64,
+        [None, ends[1]],
+        width,
+        sample,
+    )?;
+    if (u[0] - v[0]).hypot(u[1] - v[1]) >= width + 1. {
+        return None;
+    }
+    let ku = (u[0] - a[0]) / (u[1] - a[1]);
+    let kv = (v[0] - b[0]) / (v[1] - b[1]);
+    if (ku - kv).abs() < 0.001 {
+        return None;
+    }
+    let dir = (u[1] - a[1]).signum();
+    let delta = (v[0] + kv * (u[1] - v[1]) - u[0]) / (ku - kv);
+    let y = u[1] + dir * (dir * delta).clamp(0., width);
+    let tip = [(u[0] + ku * (y - u[1]) + v[0] + kv * (y - v[1])) / 2., y];
+    Some(vec![a, tip, b])
+}
+
 pub(crate) fn fit(
     runs: &[Run],
     s: i64,
-    left: f64,
-    right: f64,
+    ends: [(Point, f64); 2],
     width: f64,
     sample: &impl Fn(i64, i64) -> f32,
     drift: f64,
 ) -> Option<Vec<Point>> {
+    let [([_, left], _), ([_, right], _)] = ends;
     let low = runs.iter().map(|r| r.lo).fold(f64::INFINITY, f64::min) + width / 2.;
     let high = runs.iter().map(|r| r.hi).fold(f64::NEG_INFINITY, f64::max) - width / 2.;
     let (below, above) = (left.min(right) - low, high - left.max(right));
@@ -118,7 +268,7 @@ pub(crate) fn fit(
     if below > tol && above > tol {
         return None;
     }
-    let tip = if below > tol {
+    let mut tip = if below > tol {
         low
     } else if above > tol {
         high
@@ -126,7 +276,43 @@ pub(crate) fn fit(
         right
     };
     let peak = tip != right;
+    if peak {
+        // Integrate the faint last rows that the column hysteresis discarded.
+        // Each full transverse pen width contributes one pixel of extent.
+        let dir = if tip == high { 1 } else { -1 };
+        let radius = width / 2.;
+        let edge = tip + dir as f64 * radius;
+        let inside = edge.round() as i64 - 2 * dir;
+        let mut end = inside as f64 - dir as f64 / 2.;
+        // If the sampling columns and the axes differ, the tip can lean
+        // beyond the column containing the incident baseline.
+        let extension = if drift.abs() > 0.001 {
+            (edge - left).abs().ceil() as i64
+        } else {
+            6
+        };
+        let mut reached = 0;
+        for k in 0..=extension.max(6) {
+            let y = inside + dir * k;
+            let shift = (drift * (y as f64 - left)).round() as i64;
+            let mass: f64 = (s + shift - 1..=s + shift + runs.len() as i64)
+                .map(|x| f64::from(sample(x, y)))
+                .sum();
+            if mass < 0.10 || k > 5 && mass > 2. * width.max(1.) + 1. {
+                break;
+            }
+            end += dir as f64 * (mass / width.max(0.5)).min(1.);
+            reached = k;
+        }
+        let extension = if reached > 5 {
+            (inside + reached * dir) as f64 - edge
+        } else {
+            end - edge
+        };
+        tip += dir as f64 * (extension * dir as f64).max(0.);
+    }
     let mut legs = [Vec::new(), Vec::new()];
+    let mut binary_rows = 0;
     let mut bad = 0;
     let mut total = 0;
     let between = |y: f64, a: f64, b: f64| {
@@ -143,6 +329,8 @@ pub(crate) fn fit(
         let mut lobes = Vec::new();
         let mut mass = 0.;
         let mut moment = 0.;
+        let mut lo = 0.;
+        let mut hi = 0.;
         for j in -1..=runs.len() as i64 + 1 {
             let x = s + j;
             let w = if j <= runs.len() as i64
@@ -155,11 +343,15 @@ pub(crate) fn fit(
                 0.
             };
             if w > 0.045 {
+                if mass == 0. {
+                    lo = x as f64 + 0.5 - w.min(1.);
+                }
+                hi = x as f64 - 0.5 + w.min(1.);
                 mass += w;
                 moment += w * x as f64;
             } else if mass > 0. {
                 if mass > 0.2 {
-                    lobes.push((moment / mass, mass));
+                    lobes.push((moment / mass, mass, lo, hi));
                 }
                 mass = 0.;
                 moment = 0.;
@@ -177,13 +369,17 @@ pub(crate) fn fit(
         let (l, r) = if lobes.len() == 2 {
             (lobes[0].0, lobes[1].0)
         } else {
-            let (x, m) = lobes[0];
-            let h = if expected == 2 {
-                (m - width).max(0.) / 2.
+            let (x, _, lo, hi) = lobes[0];
+            // A binary footprint includes both partially touched edge pixels.
+            // Their unknown phases contribute one extra pixel on average.
+            let opaque =
+                (hi - lo - lobes[0].1).abs() < 0.08 && (width - width.round()).abs() < 0.12;
+            if expected == 2 && hi - lo > width + 0.9 {
+                binary_rows += usize::from(opaque && width >= 2.);
+                (lo + width / 2., hi - width / 2.)
             } else {
-                0.
-            };
-            (x - h, x + h)
+                (x, x)
+            }
         };
         if first {
             legs[0].push([l, t]);
@@ -194,6 +390,29 @@ pub(crate) fn fit(
     }
     if total == 0 || bad * 12 > total + 8 {
         return None;
+    }
+    let first_line = straight(&legs[0]);
+    let second_line = straight(&legs[1]);
+    if let Some(first) = first_line
+        && (peak && second_line.is_some() || !peak && (left - right).abs() * first.1.abs() > 1.)
+    {
+        let mut first = first;
+        let mut other = second_line.unwrap_or(first);
+        if binary_rows * 4 > total * 3 && (first.1 - other.1).abs() * (tip - left).abs() < 0.8 {
+            first.0[0] -= 0.5;
+            other.0[0] += 0.5;
+        }
+        let a = foot(first, ends[0]);
+        let b = foot(other, ends[1]);
+        if peak {
+            let u = at(first, tip);
+            let v = at(other, tip);
+            if v[0] - u[0] < 1. {
+                return Some(vec![a, [(u[0] + v[0]) / 2., tip], b]);
+            }
+            return Some(vec![a, u, v, b]);
+        }
+        return Some(vec![a, b]);
     }
     let mut out = centerline(&mut legs[0], left, tip, drift)?;
     if peak {

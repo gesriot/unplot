@@ -6,6 +6,9 @@ use rstar::{RTree, primitives::Line};
 pub(super) struct Transitions {
     pub reference: usize,
     pub detected: usize,
+    pub distinct: usize,
+    pub distinct_offsets: Vec<f64>,
+    pub distinct_false: usize,
     pub offsets: Vec<f64>,
     pub levels: Vec<f64>,
     pub peaks: usize,
@@ -98,25 +101,36 @@ pub(super) fn measure(
     stats.detected = jumps.len();
     let lines = super::metrics::segment_index(&projected);
     let mut pairs = Vec::new();
-    for pair in truth.iter().flat_map(|p| p.windows(2)) {
-        let [a, b] = [pair[0], pair[1]].map(|p| frame.to_axes(p));
-        let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
-        if (a[0] - b[0]).abs() < 0.01 && hi - lo >= height {
-            for (j, jump) in jumps.iter().enumerate() {
-                let dx = (jump.x - (a[0] + b[0]) / 2.).abs();
-                if dx <= 1. + tolerance && hi.min(jump.hi) - lo.max(jump.lo) >= 0.8 * (hi - lo) {
-                    pairs.push((dx, stats.reference, j));
+    let mut distinct = Vec::new();
+    let mut near_dense = vec![false; jumps.len()];
+    for part in truth {
+        for (i, pair) in part.windows(2).enumerate() {
+            let [a, b] = [pair[0], pair[1]].map(|p| frame.to_axes(p));
+            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+            if (a[0] - b[0]).abs() < 0.01 && hi - lo >= height {
+                let long = |p: Point, q: Point| (p[0] - q[0]).hypot(p[1] - q[1]) >= 2. * width;
+                let clear = (i == 0 || long(part[i - 1], pair[0]))
+                    && part.get(i + 2).is_none_or(|&p| long(pair[1], p));
+                distinct.push(clear);
+                stats.distinct += usize::from(clear);
+                for (j, jump) in jumps.iter().enumerate() {
+                    let dx = (jump.x - (a[0] + b[0]) / 2.).abs();
+                    let overlap = hi.min(jump.hi) - lo.max(jump.lo);
+                    near_dense[j] |= !clear && dx <= 2. * width + 1. && overlap > 0.;
+                    if dx <= 1. + tolerance && overlap >= 0.8 * (hi - lo) {
+                        pairs.push((dx, stats.reference, j));
+                    }
                 }
-            }
-            stats.reference += 1;
-        } else if hi - lo < 0.01 {
-            let y = (a[1] + b[1]) / 2.;
-            let mut x = a[0].min(b[0]) + width + 1.;
-            while x <= a[0].max(b[0]) - width - 1. {
-                if let Some(err) = level_error(&lines, x, y) {
-                    stats.levels.push(err);
+                stats.reference += 1;
+            } else if hi - lo < 0.01 {
+                let y = (a[1] + b[1]) / 2.;
+                let mut x = a[0].min(b[0]) + width + 1.;
+                while x <= a[0].max(b[0]) - width - 1. {
+                    if let Some(err) = level_error(&lines, x, y) {
+                        stats.levels.push(err);
+                    }
+                    x += 1.;
                 }
-                x += 1.;
             }
         }
     }
@@ -128,8 +142,16 @@ pub(super) fn measure(
             used_ref[i] = true;
             used_found[j] = true;
             stats.offsets.push(dx);
+            if distinct[i] {
+                stats.distinct_offsets.push(dx);
+            }
         }
     }
+    stats.distinct_false = used_found
+        .iter()
+        .zip(near_dense)
+        .filter(|(used, dense)| !**used && !dense)
+        .count();
     stats
 }
 
@@ -153,12 +175,16 @@ pub(super) fn row<'a>(name: &str, group: impl Iterator<Item = &'a super::Case>) 
         let t = &c.transitions;
         s.reference += t.reference;
         s.detected += t.detected;
+        s.distinct += t.distinct;
+        s.distinct_false += t.distinct_false;
+        s.distinct_offsets.extend_from_slice(&t.distinct_offsets);
         s.offsets.extend_from_slice(&t.offsets);
         s.levels.extend_from_slice(&t.levels);
         s.peaks += t.peaks;
         s.covered_peaks += t.covered_peaks;
     }
     s.offsets.sort_unstable_by(f64::total_cmp);
+    s.distinct_offsets.sort_unstable_by(f64::total_cmp);
     s.levels.sort_unstable_by(f64::total_cmp);
     let percent = |n: usize, d: usize| (d > 0).then(|| 100. * n as f64 / d as f64);
     print!("| {name} | {} | {} |", s.reference, s.detected);
@@ -171,16 +197,52 @@ pub(super) fn row<'a>(name: &str, group: impl Iterator<Item = &'a super::Case>) 
     ] {
         print!(" {} |", super::display(value));
     }
-    println!(
+    print!(
         " {} | {} |",
         s.peaks,
         super::display(percent(s.covered_peaks, s.peaks))
     );
+    print!(" {} |", s.distinct);
+    let matched = s.distinct_offsets.len();
+    for v in [
+        percent(matched, s.distinct),
+        percent(s.distinct_false, matched + s.distinct_false),
+        quantile(&s.distinct_offsets, 0.5),
+        quantile(&s.distinct_offsets, 0.95),
+    ] {
+        print!(" {} |", super::display(v));
+    }
+    println!();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_neighbors_exempt_only_overlapping_unmatched_jumps() -> anyhow::Result<()> {
+        let f = unplot::Frame::new([0., 0.], [1., 0.], [0., 1.])?;
+        let truth = vec![vec![
+            [0., 0.],
+            [0., 10.],
+            [6., 10.],
+            [6., 0.],
+            [7., 0.],
+            [7., 10.],
+            [12., 10.],
+        ]];
+        let mut found = truth.clone();
+        for (x, y) in [(5., 1.), (6., 30.), (14., 0.)] {
+            found.push(vec![[x, y], [x, y + 8.]]);
+        }
+        let m = measure("step", &truth, &found, &f, 1., 0.);
+        assert_eq!((m.reference, m.distinct, m.detected), (3, 1, 6));
+        assert_eq!(
+            (m.offsets.len(), m.distinct_offsets.len(), m.distinct_false),
+            (3, 1, 2)
+        );
+        Ok(())
+    }
+
     #[test]
     fn split_transition_rotated_and_duplicate() -> anyhow::Result<()> {
         let f = unplot::Frame::new([2., 3.], [12., 5.], [0., 13.])?;

@@ -15,6 +15,15 @@ use metrics::{Measurements, measure, quantile};
 use truth::{FAMILIES, Truth};
 
 const DISTORTIONS: [&str; 5] = ["jpeg", "downscale", "blur", "noise", "rotate"];
+const EVENTS: [&str; 7] = [
+    "Переходов эталона",
+    "Различимых",
+    "Совпало переходов",
+    "Совпало различимых",
+    "Найдено переходов",
+    "Вершин",
+    "Покрыто вершин",
+];
 const COLUMNS: [&str; 6] = [
     "Медиана, px",
     "p95, px",
@@ -261,9 +270,9 @@ fn table(cases: &[Case]) {
     }
     println!("\nПереходы ступенек и вершины пиков");
     println!(
-        "| Группа | Эталон | Найденные | Совпало, % | Ложные, % | Медиана ΔX, px | p95 ΔX, px | Ошибка уровня, px | Вершины | Покрыто вершин, % |"
+        "| Группа | Эталон | Найденные | Совпало, % | Ложные, % | Медиана ΔX, px | p95 ΔX, px | Ошибка уровня, px | Вершины | Покрыто вершин, % | Различимые | Совпало различимых, % | Ложных для различимых, % | Медиана ΔX различимых, px | p95 ΔX различимых, px |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---|{}", "---:|".repeat(14));
     for (name, cases) in groups {
         if cases
             .iter()
@@ -283,7 +292,8 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
         ["Эталон", "Набор", "Семейство"]
             .into_iter()
             .chain(COLUMNS)
-            .chain(["Цвет трассировки RGB", "Частей"]),
+            .chain(["Цвет трассировки RGB", "Частей"])
+            .chain(EVENTS),
     )?;
     for case in cases {
         let group = if case.real {
@@ -303,6 +313,19 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
         );
         row.push(format!("{:?}", case.used_color));
         row.push(case.part_count.to_string());
+        let t = &case.transitions;
+        row.extend(
+            [
+                t.reference,
+                t.distinct,
+                t.offsets.len(),
+                t.distinct_offsets.len(),
+                t.detected,
+                t.peaks,
+                t.covered_peaks,
+            ]
+            .map(|v| v.to_string()),
+        );
         writer.write_record(row)?;
     }
     writer.flush()?;

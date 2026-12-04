@@ -103,7 +103,10 @@ pub(crate) fn fit(
     // visible along their overlap. Leave a possible crossing in such a gap.
     for (j, r) in runs.iter().enumerate() {
         let x = first as f64 + j as f64 - drift * r.center;
-        if centers.iter().all(|c| (x - c).abs() > 1.15) {
+        if centers
+            .iter()
+            .all(|c| (x - c).abs() > (0.75 * width).clamp(0.82, 1.15))
+        {
             centers.push(x);
         }
     }
@@ -290,8 +293,187 @@ pub(crate) fn fit(
         if (exit - enter).abs() < 0.65 {
             continue;
         }
+        // Recover the raster phase of isolated risers after binning the votes.
+        let mut shifts = [0.; 5];
+        for (k, shift) in shifts.iter_mut().enumerate() {
+            let y = (enter + (exit - enter) * (k + 1) as f64 / 6.).round() as i64;
+            let c = x + drift * y as f64;
+            let (mut mass, mut moment) = (0., 0.);
+            let mut lo = c - radius - 1.;
+            let mut hi = c + radius + 1.;
+            for (i, &other) in centers.iter().enumerate() {
+                let a = if i == 0 { left } else { levels[i - 1] };
+                if i == j || (a - y as f64) * (levels[i] - y as f64) >= 0. {
+                    continue;
+                }
+                let mid = c + (other - x) / 2.;
+                if i < j {
+                    lo = lo.max(mid);
+                } else {
+                    hi = hi.min(mid);
+                }
+            }
+            for col in (lo - 0.5).ceil() as i64..=(hi + 0.5).floor() as i64 {
+                let area = (hi.min(col as f64 + 0.5) - lo.max(col as f64 - 0.5)).max(0.);
+                let ink = area * f64::from(sample(col, y));
+                mass += ink;
+                moment += ink * (col as f64 - c);
+            }
+            if mass > 0.4 * width && mass < width + 0.65 {
+                *shift = moment / mass;
+            }
+        }
+        shifts.sort_unstable_by(f64::total_cmp);
+        let x = x + shifts[2].clamp(-0.5, 0.5);
         part.extend([[x + drift * enter, enter], [x + drift * exit, exit]]);
         enter = exit;
     }
     (left - right).abs() > 0.65 || levels.iter().any(|v| (v - left).abs() > 0.65)
+}
+
+// On quantized strokes a fringe may cover an entire neighboring column.
+// Track maxima through successive horizontal scans to locate the actual risers.
+pub(crate) fn ridges(
+    runs: &[Run],
+    first: i64,
+    ends: [f64; 2],
+    width: f64,
+    sample: &impl Fn(i64, i64) -> f32,
+    drift: f64,
+) -> Option<Vec<Point>> {
+    let [left, right] = ends;
+    let low = runs
+        .iter()
+        .map(|r| r.lo)
+        .fold(f64::INFINITY, f64::min)
+        .ceil() as i64;
+    let high = runs
+        .iter()
+        .map(|r| r.hi)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .floor() as i64;
+    struct Ridge {
+        x: f64,
+        low: i64,
+        high: i64,
+        rows: usize,
+    }
+    let mut strokes: Vec<Ridge> = Vec::new();
+    for y in low..=high {
+        let weight = |i: usize| {
+            if runs[i].lo - 0.5 <= y as f64 && runs[i].hi + 0.5 >= y as f64 {
+                f64::from(sample(first + i as i64, y))
+            } else {
+                0.
+            }
+        };
+        let cutoff = ((0..runs.len()).map(weight).fold(0., f64::max) * 0.4).max(0.12);
+        let mut j = 0;
+        let mut lobes = Vec::new();
+        while j < runs.len() {
+            if weight(j) < cutoff {
+                j += 1;
+                continue;
+            }
+            let start = j;
+            let (mut mass, mut moment) = (0., 0.);
+            while j < runs.len() && weight(j) >= cutoff {
+                let w = weight(j);
+                mass += w;
+                moment += w * j as f64;
+                j += 1;
+            }
+            let lo = start as f64 + 0.5 - weight(start);
+            let hi = (j - 1) as f64 - 0.5 + weight(j - 1);
+            lobes.push((lo, hi, moment / mass));
+        }
+        let odd = (left > y as f64) != (right > y as f64);
+        let split = if (lobes.len() % 2 == 1) != odd {
+            lobes
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+                .map(|(j, _)| j)
+        } else {
+            None
+        };
+        for (j, (lo, hi, center)) in lobes.into_iter().enumerate() {
+            let centers = if split == Some(j) && hi - lo > width + 1. {
+                [Some(lo + width / 2.), Some(hi - width / 2.)]
+            } else {
+                [Some(center), None]
+            };
+            for center in centers.into_iter().flatten() {
+                let x = first as f64 + center - drift * y as f64;
+                let near = strokes
+                    .iter_mut()
+                    .filter(|s| y > s.high && y - s.high <= 4 && (s.x - x).abs() < 0.95)
+                    .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs()));
+                if let Some(s) = near {
+                    s.rows += 1;
+                    s.x += (x - s.x) / s.rows as f64;
+                    s.high = y;
+                } else {
+                    strokes.push(Ridge {
+                        x,
+                        low: y,
+                        high: y,
+                        rows: 1,
+                    });
+                }
+            }
+        }
+    }
+    strokes.retain(|s| s.high - s.low >= 3 && s.rows as f64 >= (width + 2.).max(4.));
+    strokes.sort_by(|a, b| a.x.total_cmp(&b.x));
+    if strokes.is_empty()
+        || strokes.len() > runs.len()
+        || strokes
+            .iter()
+            .any(|s| (s.rows as i64) * 10 < (s.high - s.low) * 9)
+    {
+        return None;
+    }
+    // Consecutive ridges must meet at a common painted level.
+    let mut enter = left;
+    let mut path = Vec::new();
+    for (
+        j,
+        &Ridge {
+            x,
+            low: lo,
+            high: hi,
+            ..
+        },
+    ) in strokes.iter().enumerate()
+    {
+        let [a, b] = if (enter - lo as f64).abs() < (enter - hi as f64).abs() {
+            [lo, hi]
+        } else {
+            [hi, lo]
+        };
+        let tolerance = (width * 2. + 2.).max(4.);
+        if (enter - a as f64).abs() > tolerance {
+            return None;
+        }
+        let exit = if let Some(next) = strokes.get(j + 1) {
+            let edge = if (b - next.low).abs() < (b - next.high).abs() {
+                next.low
+            } else {
+                next.high
+            };
+            if (b - edge).abs() as f64 > tolerance {
+                return None;
+            }
+            (b + edge) as f64 / 2.
+        } else {
+            if (b as f64 - right).abs() > tolerance {
+                return None;
+            }
+            right
+        };
+        path.extend([[x + drift * enter, enter], [x + drift * exit, exit]]);
+        enter = exit;
+    }
+    Some(path)
 }

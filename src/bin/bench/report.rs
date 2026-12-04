@@ -164,6 +164,8 @@ pub(super) fn compare(cases: &[Case], path: &Path) -> Result<()> {
         field(super::COLUMNS[3])?,
         field(super::COLUMNS[4])?,
     );
+    let count_fields =
+        [super::EVENTS[3], super::EVENTS[6]].map(|name| headers.iter().position(|h| h == name));
     let mut old = BTreeMap::new();
     for record in csv.records() {
         let r = record?;
@@ -175,10 +177,23 @@ pub(super) fn compare(cases: &[Case], path: &Path) -> Result<()> {
             anyhow::ensure!((0.0..=100.).contains(&v), "Доля в CSV вне диапазона");
             Ok(Some(v))
         };
+        let count = |field: Option<usize>| {
+            field
+                .map(|i| {
+                    r[i].parse::<usize>()
+                        .context("Некорректное число событий в CSV")
+                })
+                .transpose()
+        };
         anyhow::ensure!(
             old.insert(
                 std::path::PathBuf::from(&r[id]),
-                [parse(complete)?, parse(false_len)?]
+                (
+                    parse(complete)?,
+                    parse(false_len)?,
+                    count(count_fields[0])?,
+                    count(count_fields[1])?
+                )
             )
             .is_none(),
             "Повтор эталона в CSV: {}",
@@ -186,12 +201,14 @@ pub(super) fn compare(cases: &[Case], path: &Path) -> Result<()> {
         );
     }
     println!("\nУхудшения относительно прошлого прогона");
-    println!("| Эталон | Теги | Полнота была, % | Стала, % | Ложные были, % | Стали, % |");
-    println!("|---|---|---:|---:|---:|---:|");
+    println!(
+        "| Эталон | Теги | Полнота была, % | Стала, % | Ложные были, % | Стали, % | Различимые до → после | Вершины до → после |"
+    );
+    println!("|---|---|---:|---:|---:|---:|---:|---:|");
     let mut new = 0;
     let mut regressions = 0;
     for c in cases {
-        let Some([before, wrong]) = old.remove(&c.path) else {
+        let Some((before, wrong, jumps, peaks)) = old.remove(&c.path) else {
             new += 1;
             continue;
         };
@@ -199,17 +216,26 @@ pub(super) fn compare(cases: &[Case], path: &Path) -> Result<()> {
         let rate = |n: u64, d: u64| (d > 0).then(|| 100. * n as f64 / d as f64);
         let after = rate(m.covered, m.samples);
         let now = rate(m.false_samples, m.found_samples);
+        let matched = c.transitions.distinct_offsets.len();
+        let covered = c.transitions.covered_peaks;
+        let counts = |old: Option<usize>, new: usize| {
+            old.map_or_else(|| "–".into(), |n| format!("{n} → {new}"))
+        };
         if before.zip(after).is_some_and(|(a, b)| a - b > 1.)
             || wrong.zip(now).is_some_and(|(a, b)| b - a > 1.)
+            || jumps.is_some_and(|n| matched < n)
+            || peaks.is_some_and(|n| covered < n)
         {
             println!(
-                "| {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} |",
                 c.path.display(),
                 c.tags.join(", "),
                 super::display(before),
                 super::display(after),
                 super::display(wrong),
-                super::display(now)
+                super::display(now),
+                counts(jumps, matched),
+                counts(peaks, covered)
             );
             regressions += 1;
         }

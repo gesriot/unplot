@@ -100,13 +100,7 @@ fn cap(
 
 // Test each proposed limb against the selected pigment before replacing
 // the column observations. An unrelated edge can have a convincing center.
-fn supported(
-    path: &[Point],
-    runs: &[Run],
-    s: i64,
-    width: f64,
-    sample: &impl Fn(i64, i64) -> f32,
-) -> bool {
+fn on_ink(path: &[Point], sample: &impl Fn(i64, i64) -> f32) -> bool {
     if path.len() < 2 {
         return false;
     }
@@ -128,7 +122,18 @@ fn supported(
         }
         total += length;
     }
-    if missing > 0.015 * total + 1. {
+    missing <= 0.015 * total + 1.
+}
+
+fn supported(
+    path: &[Point],
+    runs: &[Run],
+    s: i64,
+    width: f64,
+    max_missed: f64,
+    sample: &impl Fn(i64, i64) -> f32,
+) -> bool {
+    if !on_ink(path, sample) {
         return false;
     }
     // Each exposed transverse center should be explained by a nearby limb.
@@ -164,7 +169,38 @@ fn supported(
             }
         }
     }
-    missed <= votes * 0.025 + 2.
+    // On a two-sided peak the transverse centroid can lie between both
+    // branches, particularly near the cap. The forward check still applies.
+    missed <= votes * max_missed + 2.
+}
+
+// Suppress subpixel kinks between consecutive portions of the same riser.
+fn simplify_risers(part: &mut Vec<Point>, drift: f64) {
+    part.dedup();
+    let mut used = 0;
+    for i in 0..part.len() {
+        let c = part[i];
+        while used >= 2 {
+            let a = part[used - 2];
+            let b = part[used - 1];
+            let dy = c[1] - a[1];
+            let dx = c[0] - a[0];
+            if dy.abs() < 3. || (dx - drift * dy).abs() > 1.5 || (b[1] - a[1]) * (c[1] - b[1]) < 0.
+            {
+                break;
+            }
+            let offset = b[0] - a[0] - (b[1] - a[1]) * dx / dy;
+            let first_dx = b[0] - a[0] - drift * (b[1] - a[1]);
+            let last_dx = c[0] - b[0] - drift * (c[1] - b[1]);
+            if offset.abs() > 0.5 || first_dx.abs().min(last_dx.abs()) > 0.25 {
+                break;
+            }
+            used -= 1;
+        }
+        part[used] = c;
+        used += 1;
+    }
+    part.truncate(used);
 }
 
 pub(crate) fn polylines(
@@ -184,13 +220,7 @@ pub(crate) fn polylines(
             let mut part = Vec::new();
 
             let dense = runs.iter().filter(|r| tall(r)).count() * 4 > runs.len() * 3;
-            let mut stable = 0;
-            let mut tested = 0;
-            for (j, r) in runs.iter().enumerate().step_by((runs.len() / 128).max(1)) {
-                if r.hi - r.lo < 12. {
-                    continue;
-                }
-                tested += 1;
+            let stationary = |j: usize, r: &Run| {
                 let samples = [0.2, 0.5, 0.8].map(|f| {
                     transverse(
                         offset + j as i64,
@@ -199,13 +229,29 @@ pub(crate) fn polylines(
                         &sample,
                     )
                 });
-                if samples.iter().all(|&(x, m)| {
+                samples.iter().all(|&(x, m)| {
                     m > 0.2 && m < width.max(1.) + 0.8 && (x - samples[1].0).abs() < 0.65
-                }) {
-                    stable += 1;
+                })
+            };
+            let mut stable = 0;
+            let mut tested = 0;
+            for (j, r) in runs.iter().enumerate().step_by((runs.len() / 128).max(1)) {
+                if r.hi - r.lo >= 12. {
+                    tested += 1;
+                    stable += usize::from(stationary(j, r));
                 }
             }
-            let flat = tested > 0 && stable * 9 >= tested
+            let repeated = runs
+                .windows(2)
+                .filter(|p| {
+                    tall(&p[0])
+                        && tall(&p[1])
+                        && (p[0].lo - p[1].lo).abs() < 0.8
+                        && (p[0].hi - p[1].hi).abs() < 0.8
+                })
+                .count();
+            let flat = !dense && repeated * 20 > runs.len()
+                || tested > 0 && stable * 9 >= tested
                 || runs
                     .windows(2)
                     .filter(|p| {
@@ -214,25 +260,97 @@ pub(crate) fn polylines(
                     .count()
                     * 6
                     > runs.len();
+            // A column on the flank can retain just a displaced piece of
+            // the entering plateau. Include that fragment in the joint fit.
+            let steep = |i: usize| {
+                if tall(&runs[i]) {
+                    return true;
+                }
+                !dense
+                    && [-1_isize, 1].into_iter().any(|d| {
+                        let neighbor = |k: isize| runs.get(i.checked_add_signed(k * d)?);
+                        neighbor(-1).zip(neighbor(1)).is_some_and(|(a, b)| {
+                            tall(a)
+                                && !tall(b)
+                                && (b.center - runs[i].center).abs() > width.max(1.) + 0.6
+                        })
+                    })
+            };
             let mut i = 0;
-            while i < runs.len() {
+            'strip: while i < runs.len() {
                 let start = i;
                 let r = runs[i];
                 let s = offset + i as i64;
                 i += 1;
-                if !tall(&r) {
+                if !steep(start) {
                     part.push([s as f64, r.center]);
                     continue;
                 }
-                while i < runs.len() && tall(&runs[i]) {
+                while i < runs.len() && steep(i) {
                     i += 1;
                 }
-                let strip = &runs[start..i];
-                let right = runs.get(i).map(|r| r.center);
                 let left = part.last().map(|p| p[1]);
+                let mut right = runs.get(i).map(|r| r.center);
+                let height = runs[start..i]
+                    .iter()
+                    .map(|r| r.hi - r.lo)
+                    .fold(0., f64::max);
+                if !dense
+                    && i - start >= 16
+                    && flat
+                    && left
+                        .zip(right)
+                        .is_some_and(|(l, r)| (l - r).abs() > 0.15 * height + width)
+                {
+                    // Opposing caps locate a common level when adjacent long
+                    // staircases meet with no exposed horizontal between them.
+                    let end = i;
+                    for j in start + 1..end {
+                        let (a, b) = (runs[j - 1], runs[j]);
+                        let lo = a.lo.max(b.lo);
+                        let hi = a.hi.min(b.hi);
+                        let anchored = j >= 2
+                            && (runs[j - 2].hi - a.hi)
+                                .abs()
+                                .min((runs[j - 2].lo - a.lo).abs())
+                                < 0.65
+                            || runs.get(j + 1).is_some_and(|r| {
+                                (r.hi - b.hi).abs().min((r.lo - b.lo).abs()) < 0.65
+                            });
+                        if anchored
+                            && tall(&a)
+                            && tall(&b)
+                            && (-width..1.5 * width + 0.5).contains(&(hi - lo))
+                        {
+                            i = j;
+                            right = Some((lo + hi) / 2.);
+                            break;
+                        }
+                    }
+                }
+                let strip = &runs[start..i];
+                let baseline = |j: usize, dir: isize, y: f64| {
+                    let x = (offset + j as i64) as f64;
+                    let get = |k: isize| {
+                        runs.get(j.checked_add_signed(k * dir)?)
+                            .filter(|r| !tall(r))
+                            .map(|r| r.center)
+                    };
+                    if let (Some(v), Some(w), Some(z)) = (get(1), get(2), get(3)) {
+                        let slope = (z - v) / 2.;
+                        if (v + z - 2. * w).abs() < 0.65 && slope.abs() < 1.5 {
+                            return ([x, v - slope], slope * dir as f64);
+                        }
+                    }
+                    ([x, y], 0.)
+                };
+                let ends = [
+                    left.map(|y| baseline(start - 1, -1, y)),
+                    right.map(|y| baseline(i, 1, y)),
+                ];
                 if !dense || flat {
-                    let optical = left.zip(right).and_then(|(a, b)| {
-                        crate::limbs::fit(strip, s, a, b, width, &sample, drift)
+                    let optical = ends[0].zip(ends[1]).and_then(|(l, r)| {
+                        crate::limbs::fit(strip, s, [l, r], width, &sample, drift)
                     });
                     let anchored = |v: Option<&Run>, level: Option<f64>| {
                         v.zip(level)
@@ -243,9 +361,27 @@ pub(crate) fn polylines(
                         && anchored(start.checked_sub(2).and_then(|j| runs.get(j)), left)
                         && anchored(runs.get(i + 1), right)
                         && left.zip(right).is_some_and(|(a, b)| (a - b).abs() > width);
-                    if !steps
-                        && let Some(ref path) = optical
-                        && supported(path, strip, s, width, &sample)
+                    let peak = optical.as_ref().is_some_and(|p| {
+                        left.zip(right).is_some_and(|(a, b)| {
+                            let depth = p.iter().map(|v| (v[1] - a).abs()).fold(0., f64::max);
+                            (a - b).abs() < 0.12 * depth
+                                && p.iter().any(|v| {
+                                    v[1] < a.min(b) - 2. * width || v[1] > a.max(b) + 2. * width
+                                })
+                        })
+                    });
+                    let optical = optical.filter(|path| {
+                        supported(
+                            path,
+                            strip,
+                            s,
+                            width,
+                            if peak && path.len() <= 4 { 0.08 } else { 0.025 },
+                            &sample,
+                        )
+                    });
+                    if let Some(path) = optical.as_ref()
+                        && (!steps || peak && path.len() == 3)
                     {
                         part.extend_from_slice(path);
                         continue;
@@ -253,18 +389,47 @@ pub(crate) fn polylines(
                     if flat && strip.len() <= 160 {
                         let before = part.len();
                         if crate::stairs::fit(&mut part, strip, s, right, width, &sample, drift)
-                            && supported(&part[before..], strip, s, width, &sample)
+                            && supported(&part[before..], strip, s, width, 0.025, &sample)
                         {
                             continue;
                         }
                         part.truncate(before);
                     }
-                    if steps
-                        && let Some(ref path) = optical
-                        && supported(path, strip, s, width, &sample)
-                    {
-                        part.extend_from_slice(path);
+                    if let Some(path) = optical {
+                        part.extend(path);
                         continue;
+                    }
+                }
+                if (!dense || strip.len() <= 32)
+                    && let Some(path) = crate::limbs::slopes(strip, s, ends, width, &sample)
+                    && (!dense || supported(&path, strip, s, width, 0.08, &sample))
+                {
+                    part.extend(path);
+                    continue;
+                }
+                if (flat || left.is_none() || right.is_none()) && (2..=32).contains(&strip.len()) {
+                    // At an open end either cap can be the incident level.
+                    let caps = |y: Option<f64>, r: Run| {
+                        if let Some(y) = y {
+                            [Some(y), None]
+                        } else {
+                            [Some(r.lo + width / 2.), Some(r.hi - width / 2.)]
+                        }
+                    };
+                    for a in caps(left, strip[0]).into_iter().flatten() {
+                        for b in caps(right, strip[strip.len() - 1]).into_iter().flatten() {
+                            if let Some(p) =
+                                crate::stairs::ridges(strip, s, [a, b], width, &sample, drift)
+                                && if p.len() == 2 {
+                                    on_ink(&p, &sample)
+                                } else {
+                                    supported(&p, strip, s, width, 0.24, &sample)
+                                }
+                            {
+                                part.extend(p);
+                                continue 'strip;
+                            }
+                        }
                     }
                 }
                 let mut cursor = start;
@@ -272,15 +437,18 @@ pub(crate) fn polylines(
                     let j = cursor;
                     let r = runs[j];
                     cursor += 1;
-                    if flat {
-                        let eps = (width * 0.65 + 0.7).max(1.2);
-                        while cursor < i
-                            && (runs[cursor].lo - r.lo).abs() < eps
-                            && (runs[cursor].hi - r.hi).abs() < eps
-                            && (cursor - j) as f64 <= width.ceil() + 1.
-                        {
-                            cursor += 1;
-                        }
+                    let eps = width.max(1.) + 2.;
+                    let merge = flat
+                        || (runs.len() <= 32
+                            && r.hi - r.lo > 12. * width
+                            && (stable > 0 || repeated >= 2));
+                    while merge
+                        && cursor < i
+                        && (runs[cursor].lo - r.lo).abs() < eps
+                        && (runs[cursor].hi - r.hi).abs() < eps
+                        && (cursor - j) as f64 <= width.ceil() + 1.
+                    {
+                        cursor += 1;
                     }
                     let x = (offset + j as i64) as f64;
                     let mut l = Limb {
@@ -324,6 +492,7 @@ pub(crate) fn polylines(
             if !dense || flat {
                 crate::limbs::order(&mut part, drift);
             }
+            simplify_risers(&mut part, drift);
             parts.push(part.into_iter().map(|p| frame.to_pixel(p)).collect());
         }
         offset += group.len() as i64;

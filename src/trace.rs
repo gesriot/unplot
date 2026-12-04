@@ -377,6 +377,148 @@ mod tests {
         Ok(())
     }
 
+    // Pixel coverage of a round pen, with optional optical blur.
+    fn painted(points: &[[f64; 2]], width: f64, blur: f32, antialias: bool) -> Result<Trace> {
+        let distance = |x: f64, y: f64, v: &[[f64; 2]]| {
+            let [dx, dy] = [v[1][0] - v[0][0], v[1][1] - v[0][1]];
+            let t = (((x - v[0][0]) * dx + (y - v[0][1]) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+            (x - v[0][0] - t * dx).hypot(y - v[0][1] - t * dy)
+        };
+        let im = RgbImage::from_fn(90, 80, |x, y| {
+            let mut ink = 0;
+            for i in 0..8 {
+                for j in 0..8 {
+                    let px = f64::from(x) + (f64::from(i) + 0.5) / 8.;
+                    let py = f64::from(y) + (f64::from(j) + 0.5) / 8.;
+                    ink += u32::from(points.windows(2).any(|v| distance(px, py, v) <= width / 2.));
+                }
+            }
+            let pale = if !antialias && ink > 0 {
+                0
+            } else {
+                (255 - 255 * ink / 64) as u8
+            };
+            Rgb([pale, pale, 255])
+        });
+        let im = if blur > 0. {
+            image::imageops::blur(&im, blur)
+        } else {
+            im
+        };
+        Ok(trace(
+            &im,
+            &frame()?,
+            &[[0., 0.], [90., 0.], [90., 80.], [0., 80.]],
+            &params(),
+        )?)
+    }
+
+    #[test]
+    fn narrow_peak_keeps_its_tip_and_sloping_feet() -> Result<()> {
+        for width in [0.8, 2.] {
+            let points = [
+                [3., 62.],
+                [40.1, 53.2],
+                [43.2, 13.2],
+                [45.6, 51.9],
+                [86., 42.],
+            ];
+            let r = painted(&points, width, 0., true)?;
+            assert_eq!(r.parts.len(), 1);
+            for &p in &points[1..4] {
+                let d = r.parts[0]
+                    .iter()
+                    .map(|q| (q[0] - p[0]).hypot(q[1] - p[1]))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(d <= 1., "width={width} point={p:?} distance={d}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn visible_pulse_sides_keep_their_separation() -> Result<()> {
+        for (span, aa) in [
+            (2., true),
+            (3.5, true),
+            (6., true),
+            (3.5, false),
+            (6., false),
+        ] {
+            let x = 40.2;
+            let r = painted(
+                &[
+                    [3., 60.],
+                    [x, 60.],
+                    [x, 16.],
+                    [x + span, 16.],
+                    [x + span, 60.],
+                    [85., 60.],
+                ],
+                2.5,
+                0.,
+                aa,
+            )?;
+            assert_eq!(r.parts.len(), 1);
+            let crossings: Vec<_> = r.parts[0]
+                .windows(2)
+                .filter_map(|v| {
+                    let [a, b] = [v[0], v[1]];
+                    ((a[1] - 38.) * (b[1] - 38.) < 0.)
+                        .then(|| a[0] + (b[0] - a[0]) * (38. - a[1]) / (b[1] - a[1]))
+                })
+                .collect();
+            assert_eq!(crossings.len(), 2, "{span}: {crossings:?}");
+            if span > 2. {
+                assert!(
+                    (crossings[0] - x).abs() < 0.5 && (crossings[1] - x - span).abs() < 0.5,
+                    "{span}: {crossings:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blurred_steep_slope_has_no_return_in_y() -> Result<()> {
+        for points in [
+            vec![[4., 9.], [35., 9.], [41., 69.], [86., 69.]],
+            vec![[35., 9.], [41., 69.], [86., 55.]],
+            vec![[4., 21.], [35., 9.], [41., 69.]],
+            vec![[3., 17.], [35., 9.], [41., 69.], [48., 15.], [85., 22.]],
+        ] {
+            let r = painted(&points, 2., 1.35, false)?;
+            assert_eq!(r.parts.len(), 1);
+            let mut ordinates = Vec::new();
+            for v in r.parts[0].windows(2) {
+                let [a, b] = [v[0], v[1]];
+                if b[0] < 35. || a[0] > 41. {
+                    continue;
+                }
+                if a[0] == b[0] {
+                    ordinates.extend([a[1], b[1]]);
+                    continue;
+                }
+                for x in [a[0].max(35.), b[0].min(41.)] {
+                    ordinates.push(a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0]));
+                }
+            }
+            assert!(
+                ordinates.iter().any(|&y| y < 12.) && ordinates.iter().any(|&y| y > 66.),
+                "{points:?} {ordinates:?} {:?}",
+                r.parts[0]
+                    .iter()
+                    .filter(|p| p[0] > 32. && p[0] < 44.)
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                ordinates.windows(2).all(|p| p[1] >= p[0] - 0.25),
+                "{ordinates:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn vertical_center_uses_transverse_coverage_once() -> Result<()> {
         for (center, width) in [(14.5_f64, 3_f64), (10.3, 1.)] {

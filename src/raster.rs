@@ -19,6 +19,8 @@ pub enum Error {
     InvalidArea,
     #[error("Недопустимые пороги, допуск цвета или штрафы трассировки")]
     InvalidTraceParams,
+    #[error("Допуск упрощения должен быть конечным и неотрицательным")]
+    InvalidOutputTolerance,
     #[error("Не удалось прочитать файл")]
     Read(#[from] std::io::Error),
     #[error("Формат не поддерживается или изображение повреждено")]

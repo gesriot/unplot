@@ -15,6 +15,7 @@ pub(super) fn segment_index(parts: &[Vec<Point>]) -> RTree<Line<Point>> {
 #[derive(Default)]
 pub(crate) struct Measurements {
     pub(crate) distances: Vec<f64>,
+    pub(crate) along_path: Vec<f64>,
     pub(crate) gap: GapLengths,
     pub(crate) covered: u64,
     pub(crate) samples: u64,
@@ -92,6 +93,16 @@ pub(crate) fn measure(
     // Counted along the found lines, so that a long false vertical run weighs by its length.
     let far2 = (2.0 + tolerance).powi(2);
     walk(found, |p| {
+        // A fixed spacing complements the historic quantile over output vertices.
+        if m.found_samples.is_multiple_of(4) {
+            m.along_path.push(
+                reference
+                    .nearest_neighbor(&p)
+                    .expect("validated truth has at least one point")
+                    .distance_2(&p)
+                    .sqrt(),
+            );
+        }
         m.found_samples += 1;
         m.false_samples += u64::from(reference.locate_within_distance(p, far2).next().is_none());
     });

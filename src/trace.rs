@@ -60,6 +60,7 @@ pub struct Trace {
     pub line_color: [u8; 3],
     /// Estimated line width in pixels, zero if the selected path is empty.
     pub width: f64,
+    pub quality: crate::TraceQuality,
 }
 
 fn alpha_map(
@@ -128,15 +129,8 @@ pub fn trace(
     let follow = |(color, peak)| trace_color(&region, &guides, area, lattice, color, peak, params);
     let primary = ink.map(follow).filter(|t| !t.parts.is_empty());
     let mostly_filled = |t: &Trace| {
-        let length = |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
-        let total: f64 = t
-            .parts
-            .iter()
-            .flat_map(|p| p.windows(2))
-            .map(|e| length(e[0], e[1]))
-            .sum();
-        let filled: f64 = t.filled.iter().map(|&[a, b]| length(a, b)).sum();
-        filled > total - filled
+        let q = t.quality;
+        q.filled_length > q.length - q.filled_length
     };
     // A path made mostly of fills may follow dots. Vote again including the long plateaus.
     if primary.as_ref().is_none_or(mostly_filled) {
@@ -161,6 +155,7 @@ pub fn trace(
             .line_color
             .unwrap_or(background.map(|c| c.round() as u8)),
         width: 0.,
+        quality: Default::default(),
     }))
 }
 
@@ -254,6 +249,7 @@ fn trace_color(
                 })
         },
     );
+    let mask = crate::quality::mask(&columns);
     let repairs = path::repair(&mut columns, &limits, pen, limit, params, peak, |x, y| {
         sample(first + x as i64, y)
     });
@@ -282,6 +278,7 @@ fn trace_color(
     let mut filled = repairs.marked(&parts, &lattice, first);
     let parts = path::join(parts, &lattice, limit, &mut filled);
     Trace {
+        quality: crate::quality::measure(&mask, first, &lattice, &parts, &filled),
         filled,
         parts,
         background,

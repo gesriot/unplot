@@ -1,4 +1,5 @@
 mod metrics;
+mod output;
 mod report;
 mod transitions;
 mod truth;
@@ -41,6 +42,14 @@ struct Case {
     width: f64,
     color: [u8; 3],
     used_color: [u8; 3],
+    mode: unplot::OutputMode,
+    quality: Option<unplot::TraceQuality>,
+    raw_points: usize,
+    points: usize,
+    pen: f64,
+    length: f64,
+    levels: output::LevelStats,
+    overlay_levels: Vec<[truth::Point; 2]>,
     part_count: usize,
     reference_parts: usize,
     crosses_break: bool,
@@ -71,6 +80,7 @@ struct Options {
     jitter: f64,
     grow: f64,
     overlays: bool,
+    output: unplot::OutputMode,
 }
 
 fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
@@ -84,7 +94,7 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
     );
     let (frame, area) = truth.placement(&path, options.jitter, options.grow)?;
     let start = Instant::now();
-    let (found, used_color, filled) = match options.algorithm {
+    let (raw, used_color, filled, pen, quality) = match options.algorithm {
         Algorithm::Trace => {
             let params = unplot::TraceParams {
                 line_color: match options.color {
@@ -94,14 +104,24 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
                 ..Default::default()
             };
             let traced = unplot::trace(&image, &frame, &area, &params)?;
-            (traced.parts, traced.line_color, traced.filled)
+            (
+                traced.parts,
+                traced.line_color,
+                traced.filled,
+                traced.width,
+                Some(traced.quality),
+            )
         }
         Algorithm::Baseline => (
             unplot::trace_baseline(&image, &area, truth.line.color),
             truth.line.color,
             Vec::new(),
+            1.,
+            None,
         ),
     };
+    let output = unplot::build_output(&raw, &filled, pen, &frame, options.output)?;
+    let found = output.parts;
     let ms = start.elapsed().as_secs_f64() * 1000.;
     let metrics = measure(
         &found,
@@ -111,6 +131,15 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
         truth.dash.as_ref(),
     );
     let (exact, _) = truth.placement(&path, 0., 0.)?;
+    let levels = if matches!(
+        options.output,
+        unplot::OutputMode::Steps | unplot::OutputMode::Auto
+    ) && (real || truth.family == "step")
+    {
+        output::levels(&truth, &exact, &frame, &output.levels, &raw, &filled)
+    } else {
+        Default::default()
+    };
     let transitions = transitions::measure(
         &truth.family,
         &truth.curve,
@@ -134,6 +163,26 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
     Ok(Case {
         reference_parts: truth.curve.len(),
         crosses_break,
+        quality,
+        mode: output.mode,
+        pen,
+        length: raw
+            .iter()
+            .flat_map(|p| p.windows(2))
+            .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+            .sum(),
+        raw_points: raw.iter().map(Vec::len).sum(),
+        points: found.iter().map(Vec::len).sum(),
+        levels,
+        overlay_levels: if options.overlays && !real {
+            output
+                .levels
+                .iter()
+                .map(|l| [l.start, l.end].map(|s| frame.to_pixel([s, l.value])))
+                .collect()
+        } else {
+            Vec::new()
+        },
         overlay_fills: if options.overlays && !real {
             filled
         } else {
@@ -384,7 +433,8 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
                 "Промежутки, px",
                 "Покрыто промежутков, px",
                 "Пересечён разрыв",
-            ]),
+            ])
+            .chain(output::HEADERS),
     )?;
     for case in cases {
         let group = if case.real {
@@ -421,6 +471,7 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
         let g = &case.metrics.gap;
         row.extend([g.filled, g.false_fill, g.omitted, g.covered].map(|v| v.to_string()));
         row.push(u8::from(case.crosses_break).to_string());
+        row.extend(output::csv(case));
         writer.write_record(row)?;
     }
     writer.flush()?;
@@ -437,6 +488,7 @@ fn run() -> Result<()> {
         jitter: 0.,
         grow: 0.,
         overlays: false,
+        output: unplot::OutputMode::Columns,
     };
     let mut worst = 20;
     let mut overlay = None;
@@ -452,6 +504,11 @@ fn run() -> Result<()> {
             csv = Some(PathBuf::from(
                 args.next().context("После --csv укажите имя файла")?,
             ));
+        } else if arg == "--output" {
+            let value = args
+                .next()
+                .context("После --output укажите вид результата")?;
+            options.output = output::parse(&value.to_string_lossy())?;
         } else if arg == "--algo" {
             let name = args
                 .next()
@@ -500,7 +557,7 @@ fn run() -> Result<()> {
             }
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--compare ФАЙЛ.csv] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
+                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--compare ФАЙЛ.csv] [--output columns|simplified[=PX]|steps|auto] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
@@ -522,6 +579,7 @@ fn run() -> Result<()> {
         .unwrap_or_else(|| "bench/real".into());
     read_folder(&real, true, options, &mut cases)?;
     table(&cases);
+    output::tables(&cases, options.output);
     if let Some(path) = compare {
         report::compare(&cases, &path)
             .with_context(|| format!("Не удалось сравнить с {}", path.display()))?;

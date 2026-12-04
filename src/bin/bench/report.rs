@@ -79,6 +79,9 @@ fn overlay(case: &Case, out: &Path) -> Result<()> {
             [255, 110, 230],
         );
     }
+    for &[a, b] in &case.overlay_levels {
+        line(&mut image, a, b, [0, 135, 150]);
+    }
     for &[a, b] in &case.overlay_fills {
         line(&mut image, a, b, [255, 135, 0]);
     }

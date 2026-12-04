@@ -42,6 +42,9 @@ struct Case {
     color: [u8; 3],
     used_color: [u8; 3],
     part_count: usize,
+    reference_parts: usize,
+    crosses_break: bool,
+    overlay_fills: Vec<[truth::Point; 2]>,
     area: [truth::Point; 4],
     overlay_parts: Vec<Vec<truth::Point>>,
     transitions: transitions::Transitions,
@@ -81,7 +84,7 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
     );
     let (frame, area) = truth.placement(&path, options.jitter, options.grow)?;
     let start = Instant::now();
-    let (found, used_color) = match options.algorithm {
+    let (found, used_color, filled) = match options.algorithm {
         Algorithm::Trace => {
             let params = unplot::TraceParams {
                 line_color: match options.color {
@@ -91,15 +94,22 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
                 ..Default::default()
             };
             let traced = unplot::trace(&image, &frame, &area, &params)?;
-            (traced.parts, traced.line_color)
+            (traced.parts, traced.line_color, traced.filled)
         }
         Algorithm::Baseline => (
             unplot::trace_baseline(&image, &area, truth.line.color),
             truth.line.color,
+            Vec::new(),
         ),
     };
     let ms = start.elapsed().as_secs_f64() * 1000.;
-    let metrics = measure(&found, &truth.curve, truth.tolerance);
+    let metrics = measure(
+        &found,
+        &truth.curve,
+        truth.tolerance,
+        &filled,
+        truth.dash.as_ref(),
+    );
     let (exact, _) = truth.placement(&path, 0., 0.)?;
     let transitions = transitions::measure(
         &truth.family,
@@ -109,7 +119,26 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
         truth.line.width,
         truth.tolerance,
     );
+    let crosses_break = truth.tags.iter().any(|t| t == "break")
+        && truth.curve.windows(2).any(|pair| {
+            let left = exact.to_axes(pair[0][pair[0].len() - 1])[0];
+            let right = exact.to_axes(pair[1][0])[0];
+            let middle = (left + right) * 0.5;
+            found.iter().any(|part| {
+                part.windows(2).any(|edge| {
+                    let x = [exact.to_axes(edge[0])[0], exact.to_axes(edge[1])[0]];
+                    x[0].min(x[1]) < middle && x[0].max(x[1]) >= middle
+                })
+            })
+        });
     Ok(Case {
+        reference_parts: truth.curve.len(),
+        crosses_break,
+        overlay_fills: if options.overlays && !real {
+            filled
+        } else {
+            Vec::new()
+        },
         transitions,
         path,
         family: truth.family,
@@ -260,6 +289,25 @@ fn table(cases: &[Case]) {
         "legend/text",
         subset(&|c| c.tags.iter().any(|t| t == "legend" || t == "text")),
     ));
+    let dash = |c: &Case| c.tags.iter().any(|t| t.starts_with("dash-"));
+    let brk = |c: &Case| c.tags.iter().any(|t| t == "break");
+    let specks = |c: &Case| c.tags.iter().any(|t| t == "specks");
+    for (label, group) in [
+        (
+            "без новых свойств",
+            subset(&|c| !dash(c) && !brk(c) && !specks(c)),
+        ),
+        (
+            "с новыми свойствами",
+            subset(&|c| dash(c) || brk(c) || specks(c)),
+        ),
+        ("dash", subset(&dash)),
+        ("dash без break", subset(&|c| dash(c) && !brk(c))),
+        ("break", subset(&brk)),
+        ("specks", subset(&specks)),
+    ] {
+        groups.push((label, group));
+    }
     if cases.iter().any(|c| c.real) {
         groups.push(("реальные", cases.iter().filter(|c| c.real).collect()));
     }
@@ -267,6 +315,41 @@ fn table(cases: &[Case]) {
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
     for (name, cases) in &groups {
         print_row(name, summarize(cases.iter().copied()));
+    }
+    println!("\nРазрывы и пятна");
+    println!(
+        "| Группа | N | Частей эталона | Частей найдено | Совпало частей, % | Заполнено, px | Ложных заполнений, % | Полнота промежутков, % | Пересечено разрывов |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (name, rows) in &groups {
+        if rows.is_empty() {
+            continue;
+        }
+        let mut sums = [0.; 4];
+        for m in rows.iter().map(|c| &c.metrics.gap) {
+            for (sum, value) in sums
+                .iter_mut()
+                .zip([m.filled, m.false_fill, m.omitted, m.covered])
+            {
+                *sum += value;
+            }
+        }
+        let ratio = |a, b| display((b > 0.).then(|| 100. * a / b));
+        println!(
+            "| {name} | {} | {} | {} | {:.3} | {:.2} | {} | {} | {} |",
+            rows.len(),
+            rows.iter().map(|c| c.reference_parts).sum::<usize>(),
+            rows.iter().map(|c| c.part_count).sum::<usize>(),
+            100. * rows
+                .iter()
+                .filter(|c| c.part_count == c.reference_parts)
+                .count() as f64
+                / rows.len() as f64,
+            sums[0],
+            ratio(sums[1], sums[0]),
+            ratio(sums[3], sums[2]),
+            rows.iter().filter(|c| c.crosses_break).count()
+        );
     }
     println!("\nПереходы ступенек и вершины пиков");
     println!(
@@ -293,7 +376,15 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
             .into_iter()
             .chain(COLUMNS)
             .chain(["Цвет трассировки RGB", "Частей"])
-            .chain(EVENTS),
+            .chain(EVENTS)
+            .chain([
+                "Частей эталона",
+                "Заполнено, px",
+                "Ложно заполнено, px",
+                "Промежутки, px",
+                "Покрыто промежутков, px",
+                "Пересечён разрыв",
+            ]),
     )?;
     for case in cases {
         let group = if case.real {
@@ -326,6 +417,10 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
             ]
             .map(|v| v.to_string()),
         );
+        row.push(case.reference_parts.to_string());
+        let g = &case.metrics.gap;
+        row.extend([g.filled, g.false_fill, g.omitted, g.covered].map(|v| v.to_string()));
+        row.push(u8::from(case.crosses_break).to_string());
         writer.write_record(row)?;
     }
     writer.flush()?;

@@ -1,4 +1,4 @@
-use super::truth::Point;
+use super::truth::{Dash, Point};
 use rstar::{PointDistance, RTree, primitives::Line};
 
 pub(super) fn segment_index(parts: &[Vec<Point>]) -> RTree<Line<Point>> {
@@ -15,10 +15,37 @@ pub(super) fn segment_index(parts: &[Vec<Point>]) -> RTree<Line<Point>> {
 #[derive(Default)]
 pub(crate) struct Measurements {
     pub(crate) distances: Vec<f64>,
+    pub(crate) gap: GapLengths,
     pub(crate) covered: u64,
     pub(crate) samples: u64,
     pub(crate) false_samples: u64,
     pub(crate) found_samples: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct GapLengths {
+    pub(crate) filled: f64,
+    pub(crate) false_fill: f64,
+    pub(crate) omitted: f64,
+    pub(crate) covered: f64,
+}
+
+// Midpoint quadrature with weights in final image pixels, including fractional ends.
+fn lengths(a: Point, b: Point, index: &RTree<Line<Point>>, radius2: f64) -> (f64, f64) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let length = dx.hypot(dy);
+    let n = (4. * length).ceil().max(1.) as usize;
+    let near = (0..n)
+        .filter(|i| {
+            let t = (*i as f64 + 0.5) / n as f64;
+            index
+                .locate_within_distance([a[0] + dx * t, a[1] + dy * t], radius2)
+                .next()
+                .is_some()
+        })
+        .count();
+    (length, length * (near as f64 / n as f64))
 }
 
 /// Visit both ends of each part and points every 0.25 px along it.
@@ -46,7 +73,13 @@ fn walk(parts: &[Vec<Point>], mut sample: impl FnMut(Point)) {
     }
 }
 
-pub(crate) fn measure(found: &[Vec<Point>], truth: &[Vec<Point>], tolerance: f64) -> Measurements {
+pub(crate) fn measure(
+    found: &[Vec<Point>],
+    truth: &[Vec<Point>],
+    tolerance: f64,
+    fills: &[[Point; 2]],
+    dash: Option<&Dash>,
+) -> Measurements {
     let reference = segment_index(truth);
     let result = segment_index(found);
     let mut m = Measurements::default();
@@ -67,6 +100,38 @@ pub(crate) fn measure(found: &[Vec<Point>], truth: &[Vec<Point>], tolerance: f64
         m.samples += 1;
         m.covered += u64::from(result.locate_within_distance(p, radius2).next().is_some());
     });
+    for &[a, b] in fills {
+        let (length, near) = lengths(a, b, &reference, far2);
+        m.gap.filled += length;
+        m.gap.false_fill += length - near;
+    }
+    if let Some(dash) = dash {
+        for part in truth {
+            let mut phase = 0;
+            let mut left = dash.lengths[0];
+            for pair in part.windows(2) {
+                let [a, b] = [pair[0], pair[1]];
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let span = (dx / dash.scale[0]).hypot(dy / dash.scale[1]);
+                let at = |s| [a[0] + dx * s / span, a[1] + dy * s / span];
+                let mut pos = 0.;
+                while pos < span {
+                    let step = left.min(span - pos);
+                    if phase % 2 == 1 {
+                        let (total, near) = lengths(at(pos), at(pos + step), &result, radius2);
+                        m.gap.omitted += total;
+                        m.gap.covered += near;
+                    }
+                    pos += step;
+                    left -= step;
+                    if left <= 1e-10 {
+                        phase = (phase + 1) % dash.lengths.len();
+                        left = dash.lengths[phase];
+                    }
+                }
+            }
+        }
+    }
     m
 }
 
@@ -98,7 +163,29 @@ mod tests {
     }
 
     #[test]
+    fn dash_phase_turns_with_the_curve_and_resets_at_a_break() {
+        let part = vec![[0., 0.], [2., 0.], [2., 3.]];
+        let second = vec![[10., 0.], [12., 0.]];
+        let dash = Dash {
+            lengths: vec![2., 1.],
+            scale: [0.5, 1.],
+        };
+        // The first edge spans four source pixels. The two gaps on this
+        // L-shaped part measure 0.5 and 1 final pixels. The next part restarts.
+        let truth = [part, second];
+        let fills = [[[0., 0.], [2., 0.]], [[0., 10.], [3., 10.]]];
+        let m = measure(&truth, &truth, 0., &fills, Some(&dash));
+        assert_eq!((m.gap.omitted, m.gap.covered), (2., 2.));
+        assert_eq!((m.gap.filled, m.gap.false_fill), (5., 3.));
+        let m = measure(&[], &truth, 0., &[], Some(&dash));
+        assert_eq!((m.gap.omitted, m.gap.covered), (2., 0.));
+    }
+
+    #[test]
     fn coverage_spacing_gaps_and_tolerance() {
+        let measure = |found: &[Vec<Point>], truth: &[Vec<Point>], tolerance| {
+            super::measure(found, truth, tolerance, &[], None)
+        };
         let truth = [vec![[0., 0.], [0.1, 0.], [4., 0.]]];
         let same = measure(&truth, &truth, 0.);
         assert_eq!(

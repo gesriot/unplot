@@ -10,7 +10,12 @@ def errors(image, truth):
     height, width = image.shape[:2]
     crossings = np.zeros(width, dtype=int)
     expected = np.full(width, np.nan)
-    for part in truth["curve"]:
+    parts = truth["curve"]
+    if dash := truth.get("dash"):
+        from gen import dashed_parts
+        parts = (stroke for part in parts for stroke in
+                 dashed_parts(np.asarray(part), dash["lengths"], dash["scale"]))
+    for part in parts:
         for (x1, y1), (x2, y2) in zip(part, part[1:]):
             if x1 > x2:
                 x1, x2, y1, y2 = x2, x1, y2, y1

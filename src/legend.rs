@@ -64,7 +64,14 @@ pub(crate) fn suppress(region: &Region<'_>, alpha: &mut [f32]) {
                         * 4
                         >= (y - top.y - 3) * 3
                 };
-                if has_side(a) && has_side(x - 1) {
+                // A graph grid continues past the two corners of each cell.
+                let extends = |row: usize| {
+                    [a.checked_sub(7), x.checked_add(6)]
+                        .into_iter()
+                        .flatten()
+                        .any(|col| col < w && gray(col, row).abs_diff(shade) < 7)
+                };
+                if !extends(top.y) && !extends(y) && has_side(a) && has_side(x - 1) {
                     remove_interior(alpha, w, top, &bottom);
                     break;
                 }

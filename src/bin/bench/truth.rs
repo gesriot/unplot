@@ -21,7 +21,14 @@ pub(crate) struct Truth {
     calibration: Calibration,
     pub(crate) area: [Point; 4],
     pub(crate) curve: Vec<Vec<Point>>,
+    pub(crate) dash: Option<Dash>,
     pub(crate) tolerance: f64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Dash {
+    pub(crate) lengths: Vec<f64>,
+    pub(crate) scale: [f64; 2],
 }
 
 #[derive(Deserialize)]
@@ -128,6 +135,18 @@ impl Truth {
             self.line.width > 0. && self.tolerance >= 0.,
             "Неверная толщина линии или допуск"
         );
+        if let Some(dash) = &self.dash {
+            ensure!(
+                !dash.lengths.is_empty()
+                    && dash.lengths.len().is_multiple_of(2)
+                    && dash
+                        .lengths
+                        .iter()
+                        .chain(&dash.scale)
+                        .all(|&v| v.is_finite() && v >= 0.001),
+                "Неверный шаг или масштаб пунктира"
+            );
+        }
         let c = &self.calibration;
         ensure!(
             c.origin.x.is_some()

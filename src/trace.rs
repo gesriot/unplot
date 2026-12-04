@@ -23,6 +23,10 @@ pub struct TraceParams {
     pub gap_penalty: f64,
     /// Cost to enter or leave the gap state.
     pub gap_open: f64,
+    /// Maximum unobserved distance in image pixels. Zero disables filling.
+    pub max_gap_px: f64,
+    /// Additional limit in estimated transverse pen widths.
+    pub max_gap_widths: f64,
 }
 
 impl Default for TraceParams {
@@ -35,6 +39,8 @@ impl Default for TraceParams {
             jump_penalty: 2.,
             gap_penalty: 0.25,
             gap_open: 6.,
+            max_gap_px: 12.,
+            max_gap_widths: 8.,
         }
     }
 }
@@ -44,6 +50,8 @@ impl Default for TraceParams {
 pub struct Trace {
     /// Separate polylines, in the original image's pixel coordinates.
     pub parts: Vec<Vec<[f64; 2]>>,
+    /// Reconstructed edges, in the same pixel coordinates as the polylines.
+    pub filled: Vec<[[f64; 2]; 2]>,
     pub background: [f64; 3],
     /// Estimated visible stroke color. An empty result retains the hint or background.
     pub line_color: [u8; 3],
@@ -157,9 +165,15 @@ pub fn trace(
         && params.weak_threshold > 0.
         && params.weak_threshold <= params.strong_threshold
         && params.strong_threshold <= 1.
-        && [params.jump_penalty, params.gap_penalty, params.gap_open]
-            .iter()
-            .all(|v| v.is_finite() && *v >= 0.))
+        && [
+            params.jump_penalty,
+            params.gap_penalty,
+            params.gap_open,
+            params.max_gap_px,
+            params.max_gap_widths,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.))
     {
         return Err(Error::InvalidTraceParams);
     }
@@ -207,6 +221,7 @@ pub fn trace(
     }
     Ok(Trace {
         parts: Vec::new(),
+        filled: Vec::new(),
         background,
         line_color: params
             .line_color
@@ -261,18 +276,56 @@ fn trace_color(
             )
         }
     };
+    let mut limits = Vec::new();
     let mut columns = Vec::new();
     for s in first..=s1.min(b1).floor() as i64 {
         let (lo, hi) = span(&polygon, 0, s as f64);
         let (b_lo, b_hi) = span(&bounds, 0, s as f64);
         let ts = lo.max(b_lo).ceil() as i64..=hi.min(b_hi).floor() as i64;
+        limits.push(ts.clone());
         let column = runs(ts.map(|t| (t, sample(s, t))), params);
         columns.push(column);
     }
     path::exclude_boxes(&mut columns);
-    let selected = path::viterbi(&columns, params, peak);
+    // A column through an inclined dash overestimates its transverse width.
+    let mut short = Vec::new();
+    for pair in columns.windows(2) {
+        for r in pair[0]
+            .iter()
+            .filter(|r| r.hi - r.lo <= 6. && r.peak >= 0.78 * peak)
+        {
+            let slope = pair[1]
+                .iter()
+                .filter(|v| v.end >= r.start && v.start <= r.end)
+                .map(|v| (v.center - r.center).abs())
+                .min_by(f64::total_cmp)
+                .unwrap_or(0.);
+            short.push(r.mass / 1_f64.hypot(slope));
+        }
+    }
+    let mid = short.len() / 2;
+    let pen = if short.is_empty() {
+        1.
+    } else {
+        *short.select_nth_unstable_by(mid, f64::total_cmp).1
+    }
+    .clamp(1., 5.);
+    let limit = params.max_gap_px.min(pen * params.max_gap_widths);
+    let repairs = path::repair(&mut columns, &limits, pen, limit, params, peak, |x, y| {
+        sample(first + x as i64, y)
+    });
+    let sample = |s: i64, t: i64| sample(s, t).max(repairs.alpha((s - first) as usize, t));
+    let costs = TraceParams {
+        gap_open: if repairs.fragmented {
+            params.gap_open / 2.
+        } else {
+            params.gap_open
+        },
+        ..*params
+    };
+    let selected = path::viterbi(&columns, &costs, peak);
     let width = line_width(&selected, first, sample, params);
-    let parts = crate::vertical::polylines(
+    let mut parts = crate::vertical::polylines(
         &selected,
         first,
         &lattice,
@@ -286,7 +339,26 @@ fn trace_color(
             .map(|(a, b)| a * b)
             .sum::<f64>(),
     );
+    // A speck is compact and isolated. Dots along the path have a nearby continuation.
+    let mut isolated = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        let a = p[0];
+        let b = p[p.len() - 1];
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= limit + 1.;
+        let connected = i > 0 && near(parts[i - 1][parts[i - 1].len() - 1], a)
+            || i + 1 < parts.len() && near(b, parts[i + 1][0]);
+        isolated.push(
+            parts.len() > 1
+                && !connected
+                && p.iter().all(|q| (q[0] - a[0]).hypot(q[1] - a[1]) <= 5.),
+        );
+    }
+    let mut flags = isolated.into_iter();
+    parts.retain(|_| !flags.next().expect("one flag per part"));
+    let mut filled = repairs.marked(&parts, &lattice, first);
+    let parts = path::join(parts, &lattice, limit, &mut filled);
     Trace {
+        filled,
         parts,
         background,
         line_color,
@@ -312,6 +384,92 @@ mod tests {
     }
     fn frame() -> Result<Frame> {
         Ok(Frame::new([1.2, 21.3], [19.7, 21.3], [4., 0.])?)
+    }
+
+    fn sample_curve(ink: impl Fn(u32, u32) -> bool) -> Result<Trace> {
+        let im = RgbImage::from_fn(100, 64, |x, y| Rgb(if ink(x, y) { BLUE } else { [255; 3] }));
+        let f = Frame::new([0., 64.], [100., 64.], [0., 0.])?;
+        Ok(trace(
+            &im,
+            &f,
+            &[[0., 0.], [100., 0.], [100., 64.], [0., 64.]],
+            &params(),
+        )?)
+    }
+
+    #[test]
+    fn separated_dashes_form_one_marked_line() -> Result<()> {
+        let r = sample_curve(|x, y| y == 30 && x % 10 < 6)?;
+        assert_eq!(r.parts.len(), 1);
+        for x in (8..91).step_by(10) {
+            assert!(
+                r.filled
+                    .iter()
+                    .any(|[a, b]| a[0].min(b[0]) <= x as f64 && a[0].max(b[0]) >= x as f64)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_knee_follows_both_arms() -> Result<()> {
+        let r = sample_curve(|x, y| {
+            (x < 48 && y == 40 && (x + 8) % 10 < 6)
+                || (x == 50 && (17..39).contains(&y) && !(27..30).contains(&y))
+                || (x >= 50 && y == 17 && (x - 50) % 10 < 6)
+        })?;
+        assert_eq!(r.parts.len(), 1);
+        assert!(
+            r.parts[0]
+                .iter()
+                .any(|p| (p[0] - 50.5).hypot(p[1] - 40.5) <= 1.)
+        );
+        assert!(!r.filled.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn wide_gap_stays_open() -> Result<()> {
+        let r = sample_curve(|x, y| y == 30 && !(30..70).contains(&x))?;
+        assert_eq!(r.parts.len(), 2);
+        assert!(r.filled.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn speck_above_level_is_absent() -> Result<()> {
+        let r = sample_curve(|x, y| y == 40 || (46..49).contains(&x) && (24..27).contains(&y))?;
+        assert_eq!(r.parts.len(), 1);
+        assert!(r.parts[0].iter().all(|p| (p[1] - 40.5).abs() < 0.01));
+        Ok(())
+    }
+
+    #[test]
+    fn aligned_dots_form_one_path() -> Result<()> {
+        let r = sample_curve(|x, y| (30..32).contains(&y) && x % 5 < 2)?;
+        assert_eq!(r.parts.len(), 1);
+        let p = &r.parts[0];
+        assert!(p[0][0] < 2. && p.last().unwrap()[0] > 94.);
+        assert!(!r.filled.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn three_dashes_make_one_vertical() -> Result<()> {
+        let r = sample_curve(|x, y| {
+            x <= 50 && y == 42
+                || x >= 50 && y == 16
+                || x == 50
+                    && ((16..=22).contains(&y) || (26..=32).contains(&y) || (36..=42).contains(&y))
+        })?;
+        assert_eq!(r.parts.len(), 1);
+        for y in [24., 34.] {
+            assert!(r.filled.iter().any(|[a, b]| (a[0] - 50.5).abs() <= 1.
+                && (b[0] - 50.5).abs() <= 1.
+                && a[1].min(b[1]) <= y
+                && a[1].max(b[1]) >= y));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1054,14 +1212,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_columns_split_the_curve_and_blank_images_stay_empty() -> Result<()> {
+    fn zero_gap_limit_keeps_missing_columns_open_and_blank_images_stay_empty() -> Result<()> {
         let mut im = RgbImage::from_pixel(32, 24, Rgb([255; 3]));
         let blank = trace(&im, &frame()?, &AREA, &params())?;
         assert!(blank.parts.is_empty());
         for x in (0..14).chain(18..32) {
             im.put_pixel(x, 12, Rgb(BLUE));
         }
-        let r = trace(&im, &frame()?, &AREA, &params())?;
+        let r = trace(
+            &im,
+            &frame()?,
+            &AREA,
+            &TraceParams {
+                max_gap_px: 0.,
+                ..params()
+            },
+        )?;
         assert_eq!(r.parts.iter().map(Vec::len).collect::<Vec<_>>(), [14, 14]);
         Ok(())
     }

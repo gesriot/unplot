@@ -7,7 +7,7 @@ from pathlib import Path
 
 import matplotlib
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 matplotlib.use("Agg")
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -116,6 +116,49 @@ def distort(image, kind, rng, tags):
     return image, matrix, offset
 
 
+def feature(seed, index, kind):
+    # One independently chosen member of each block of eight per family.
+    block, slot = divmod((index - 1) // len(FAMILIES), 8)
+    rng = np.random.default_rng([seed, (index - 1) % len(FAMILIES), block, kind])
+    return rng if slot == rng.integers(8) else None
+
+
+def clip_part(points, coords, lo, hi):
+    ends = np.column_stack([np.interp([lo, hi], coords, axis) for axis in points.T])
+    return np.vstack((ends[0], points[np.searchsorted(coords, lo, side="right"):
+                                      np.searchsorted(coords, hi, side="left")], ends[1]))
+
+
+def dashed_parts(points, lengths, scale=(1., 1.)):
+    distances = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0) / scale, axis=1))]
+    start, k = 0., 0
+    while start < distances[-1]:
+        end = min(start + lengths[k], distances[-1])
+        if k % 2 == 0:
+            yield clip_part(points, distances, start, end)
+        start, k = end, (k + 1) % len(lengths)
+
+
+def add_specks(image, parts, bounds, width, rgb, rng):
+    segments = np.concatenate([np.stack((p[:-1], p[1:]), axis=1) for p in parts])
+    a = segments[:, 0]
+    delta = segments[:, 1] - a
+    squared = np.maximum((delta * delta).sum(axis=1), 1e-12)
+    left, bottom, right, top = bounds
+    draw = ImageDraw.Draw(image)
+    for _ in range(rng.integers(5, 31)):
+        size = int(rng.integers(1, 5))
+        while True:
+            x = int(rng.integers(math.ceil(left + 2), math.floor(right - size - 1)))
+            y = int(rng.integers(math.ceil(image.height - top + 2), math.floor(image.height - bottom - size - 1)))
+            center = np.array([x + size / 2, image.height - y - size / 2])
+            u = np.clip(((center - a) * delta).sum(axis=1) / squared, 0, 1)
+            distance = np.linalg.norm(center - a - u[:, None] * delta, axis=1).min()
+            if distance > max(3 * width, width + 2) + size / math.sqrt(2) + 1:
+                break
+        draw.rectangle((x, y, x + size - 1, y + size - 1), fill=tuple(map(int, rgb)))
+
+
 def generate(out, seed, index):
     sequence = np.random.SeedSequence([seed, index])
     rng = np.random.default_rng(sequence)
@@ -184,6 +227,31 @@ def generate(out, seed, index):
             tags.append("grid-" + shade)
         ax.grid(color=color, linewidth=grid_rng.uniform(.5, 1.2) * 72 / dpi, linestyle=grid)
     ax.set_axisbelow(True)
+    points = ax.transData.transform(np.column_stack((x, y)))
+    parts = [points]
+    break_rng = feature(seed, index, 5)
+    if break_rng is not None:
+        fraction = break_rng.uniform(.05, .2)
+        start = break_rng.uniform(.08, .92 - fraction)
+        coords = points[:, 0]
+        left, right = coords[[0, -1]]
+        parts = [clip_part(points, coords, left, left + start * (right - left)),
+                 clip_part(points, coords, left + (start + fraction) * (right - left), right)]
+        tags.append("break")
+    dash_rng = feature(seed, index, 4)
+    pattern = None
+    strokes = parts
+    if dash_rng is not None:
+        style = dash_rng.choice(["dashed", "dashdot", "dotted", "custom"])
+        pattern = {"dashed": [3.7, 1.6], "dashdot": [6.4, 1.6, 1., 1.6],
+                   "dotted": [1., 1.65], "custom": [dash_rng.uniform(2, 7), dash_rng.uniform(1, 4)]}[style]
+        pattern = [v * line_width for v in pattern]
+        strokes = [stroke for part in parts for stroke in dashed_parts(part, pattern)]
+        tags.append("dash-" + style)
+    if pattern is not None or break_rng is not None:
+        # The painter and the reference use the same clipped display-space segments.
+        joined = np.concatenate([np.vstack((stroke, [np.nan, np.nan])) for stroke in strokes])
+        x, y = ax.transData.inverted().transform(joined).T
     ax.plot(x, y, color=rgb / 255, linewidth=line_width * 72 / dpi, snap=False,
             antialiased=aa, solid_capstyle="butt", solid_joinstyle="round", label="Измерение")
     font = 11 * 72 / dpi
@@ -204,6 +272,11 @@ def generate(out, seed, index):
     image = Image.fromarray(np.asarray(fig.canvas.buffer_rgba())).convert("RGB")
     if image.size != (width, height):
         raise ValueError(f"Неверный размер холста: {image.size}")
+
+    speck_rng = feature(seed, index, 6)
+    if speck_rng is not None:
+        add_specks(image, parts, ax.bbox.extents, line_width, rgb, speck_rng)
+        tags.append("specks")
 
     kind = rng.choice(["clean", "jpeg", "downscale", "blur", "noise", "rotate"], p=[.4, .12, .12, .12, .12, .12])
     image, matrix, offset = distort(image, kind, rng, tags)
@@ -237,9 +310,11 @@ def generate(out, seed, index):
             "y_axis": {"scale": "log" if log_y else "linear", "format": "number"},
         },
         "area": pixels([[l, t], [r, t], [r, b], [l, b]]),
-        "curve": [pixels(ax.transData.transform(np.column_stack((x, y))))],
+        "curve": [pixels(part) for part in parts],
         "tolerance": 0.0, "params": {"seed": seed, "index": index, "dpi": dpi},
     }
+    if pattern is not None:
+        truth["dash"] = {"lengths": pattern, "scale": np.linalg.norm(matrix, axis=0).tolist()}
     image.save(out / truth["image"], **options)
     (out / (name + ".json")).write_text(json.dumps(truth, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     fig.clear()

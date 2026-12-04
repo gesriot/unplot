@@ -31,7 +31,13 @@ struct Case {
     ms: f64,
 }
 
-fn run_case(path: PathBuf, real: bool) -> Result<Case> {
+#[derive(Clone, Copy)]
+enum Algorithm {
+    Trace,
+    Baseline,
+}
+
+fn run_case(path: PathBuf, real: bool, algorithm: Algorithm) -> Result<Case> {
     let truth = Truth::read(&path)?;
     let image_path = path.with_file_name(&truth.image);
     let image = unplot::load(&image_path)?;
@@ -41,7 +47,16 @@ fn run_case(path: PathBuf, real: bool) -> Result<Case> {
         image_path.display()
     );
     let start = Instant::now();
-    let found = unplot::trace_baseline(&image, &truth.area, truth.line.color);
+    let found = match algorithm {
+        Algorithm::Trace => {
+            let params = unplot::TraceParams {
+                line_color: truth.line.color,
+                ..Default::default()
+            };
+            unplot::trace(&image, &truth.frame()?, &truth.area, &params)?.parts
+        }
+        Algorithm::Baseline => unplot::trace_baseline(&image, &truth.area, truth.line.color),
+    };
     let ms = start.elapsed().as_secs_f64() * 1000.;
     let metrics = measure(&found, &truth.curve, truth.tolerance);
     Ok(Case {
@@ -54,7 +69,12 @@ fn run_case(path: PathBuf, real: bool) -> Result<Case> {
     })
 }
 
-fn read_folder(folder: &Path, real: bool, cases: &mut Vec<Case>) -> Result<()> {
+fn read_folder(
+    folder: &Path,
+    real: bool,
+    algorithm: Algorithm,
+    cases: &mut Vec<Case>,
+) -> Result<()> {
     let entries = match fs::read_dir(folder) {
         Err(err) if real && err.kind() == io::ErrorKind::NotFound => {
             println!(
@@ -84,7 +104,7 @@ fn read_folder(folder: &Path, real: bool, cases: &mut Vec<Case>) -> Result<()> {
     );
     for path in paths {
         let context = format!("Эталон {}", path.display());
-        cases.push(run_case(path, real).context(context)?);
+        cases.push(run_case(path, real, algorithm).context(context)?);
     }
     Ok(())
 }
@@ -98,7 +118,7 @@ fn mean(values: &[f64]) -> Option<f64> {
     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
-/// Distance quantiles pool the points of all images; completeness and false points are
+/// Distance quantiles pool the points of all images; completeness and the false share are
 /// averaged per image, so that long curves (noisy signals) do not outweigh the others.
 fn summarize<'a>(cases: impl Iterator<Item = &'a Case>) -> Summary {
     let mut ds = Vec::new();
@@ -112,8 +132,8 @@ fn summarize<'a>(cases: impl Iterator<Item = &'a Case>) -> Summary {
         if m.samples > 0 {
             completeness.push(100. * m.covered as f64 / m.samples as f64);
         }
-        if !m.distances.is_empty() {
-            false_shares.push(100. * m.false_points as f64 / m.distances.len() as f64);
+        if m.found_samples > 0 {
+            false_shares.push(100. * m.false_samples as f64 / m.found_samples as f64);
         }
     }
     ds.sort_unstable_by(f64::total_cmp);
@@ -220,6 +240,7 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
 fn run() -> Result<()> {
     let mut folders = Vec::new();
     let mut csv = None;
+    let mut algorithm = Algorithm::Trace;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--csv" {
@@ -227,8 +248,17 @@ fn run() -> Result<()> {
             csv = Some(PathBuf::from(
                 args.next().context("После --csv укажите имя файла")?,
             ));
+        } else if arg == "--algo" {
+            let name = args
+                .next()
+                .context("После --algo укажите trace или baseline")?;
+            algorithm = match name.to_str() {
+                Some("trace") => Algorithm::Trace,
+                Some("baseline") => Algorithm::Baseline,
+                _ => bail!("Неизвестный алгоритм: {}", name.to_string_lossy()),
+            };
         } else if arg == "--help" || arg == "-h" {
-            println!("Запуск: bench [ПАПКА...] [--csv ФАЙЛ]");
+            println!("Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ]");
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
             bail!("Неизвестный параметр: {}", arg.to_string_lossy());
@@ -241,12 +271,12 @@ fn run() -> Result<()> {
     }
     let mut cases = Vec::new();
     for folder in folders {
-        read_folder(&folder, false, &mut cases)?;
+        read_folder(&folder, false, algorithm, &mut cases)?;
     }
     let real = env::var_os("UNPLOT_REAL_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| "../getdata/dist/truth".into());
-    read_folder(&real, true, &mut cases)?;
+    read_folder(&real, true, algorithm, &mut cases)?;
     if let Some(path) = csv {
         write_csv(&path, &cases)
             .with_context(|| format!("Не удалось записать CSV {}", path.display()))?;

@@ -1,4 +1,4 @@
-use crate::RgbImage;
+use crate::{RgbImage, color::Histogram};
 
 /// Average the matching pixel centers in each column of the area's bounding box.
 pub fn trace_baseline(image: &RgbImage, area: &[[f64; 2]; 4], line: [u8; 3]) -> Vec<Vec<[f64; 2]>> {
@@ -17,28 +17,22 @@ pub fn trace_baseline(image: &RgbImage, area: &[[f64; 2]; 4], line: [u8; 3]) -> 
     if xs.is_empty() || ys.is_empty() {
         return Vec::new();
     }
-    let mut bins = vec![[0u64; 4]; 4096];
+    let mut histogram = Histogram::new();
     for y in ys.clone() {
         for x in xs.clone() {
-            let [r, g, b] = image.get_pixel(x, y).0.map(usize::from);
-            let bin = &mut bins[(r >> 4) * 256 + (g >> 4) * 16 + (b >> 4)];
-            bin[0] += 1;
-            bin[1] += r as u64;
-            bin[2] += g as u64;
-            bin[3] += b as u64;
+            histogram.add(image.get_pixel(x, y).0);
         }
     }
-    let [count, r, g, b] = *bins
-        .iter()
-        .max_by_key(|bin| bin[0])
-        .expect("histogram has 4096 bins");
+    let background = histogram
+        .background()
+        .expect("both pixel ranges are nonempty");
     let distance2 = |rgb: [f64; 3]| {
         rgb.iter()
             .zip(line)
             .map(|(a, b)| (a - f64::from(b)).powi(2))
             .sum::<f64>()
     };
-    let threshold2 = distance2([r, g, b].map(|v| v as f64 / count as f64)) / 4.0;
+    let threshold2 = distance2(background) / 4.0;
     let mut parts = Vec::new();
     let mut part = Vec::new();
     for x in xs {

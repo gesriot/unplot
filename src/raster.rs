@@ -11,7 +11,14 @@ use thiserror::Error;
 const MAX_DECODE_BYTES: u64 = 2 << 30;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
+    #[error("Точки не задают невырожденную систему осей")]
+    InvalidFrame,
+    #[error("Область поиска должна быть выпуклым четырёхугольником с пикселями изображения")]
+    InvalidArea,
+    #[error("Недопустимые пороги, допуск цвета или штрафы трассировки")]
+    InvalidTraceParams,
     #[error("Не удалось прочитать файл")]
     Read(#[from] std::io::Error),
     #[error("Формат не поддерживается или изображение повреждено")]

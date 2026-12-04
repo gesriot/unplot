@@ -53,6 +53,11 @@ struct Calibration {
 }
 
 impl Truth {
+    pub(crate) fn frame(&self) -> Result<unplot::Frame> {
+        let c = &self.calibration;
+        Ok(unplot::Frame::new(c.origin.px, c.x_max.px, c.y_max.px)?)
+    }
+
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let file = File::open(path).context("Не удалось открыть эталон")?;
         let truth: Self =

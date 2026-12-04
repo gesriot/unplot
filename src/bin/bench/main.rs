@@ -519,7 +519,7 @@ fn run() -> Result<()> {
     }
     let real = env::var_os("UNPLOT_REAL_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| "../getdata/dist/truth".into());
+        .unwrap_or_else(|| "bench/real".into());
     read_folder(&real, true, options, &mut cases)?;
     table(&cases);
     if let Some(path) = compare {

@@ -7,6 +7,7 @@ const SPINE_DEPTH_TOL: u8 = 16; // Grid and frame cores can differ slightly afte
 const BLOCKS: usize = 8;
 // Twelve samples per stretch include ink in typical dotted patterns.
 const SAMPLES: usize = 12;
+const DOT_CONTRAST_DIVISOR: u16 = 3; // A gap loses more than a third of the dot core contrast.
 // The upper quartile detects dots without letting one crossing dominate a stretch.
 const DOT_RANK: usize = SAMPLES * 3 / 4;
 // Pixel noise and almost-black data are poor evidence for a background ruling.
@@ -121,7 +122,7 @@ impl Band {
 struct Axis {
     first: i64,
     mask: Vec<(Shade, u8)>,
-    floors: Vec<u8>,
+    profile: Vec<(u8, u8)>,
     straight: Vec<bool>,
     dots: Vec<(Shade, u8, bool)>,
     bands: Vec<Band>,
@@ -171,7 +172,10 @@ fn dotted_profile(
                 bits | (u128::from(v.depth > mid) << j)
             });
             let transitions = (pattern ^ (pattern >> 1)) & ((1 << (SAMPLES - 1)) - 1);
-            if transitions.count_ones() >= 2 && high.depth >= MIN_INK {
+            if u16::from(high.depth - low) * DOT_CONTRAST_DIVISOR > u16::from(high.depth)
+                && transitions.count_ones() >= 2
+                && high.depth >= MIN_INK
+            {
                 *core = high;
                 hits += 1;
                 bits |= pattern << (k * SAMPLES);
@@ -240,7 +244,7 @@ impl Axis {
         let count = (range[1].ceil() as i64 - first + 1) as usize;
         let dots = dotted_profile(first, count, along, &sample, bg);
         let mut profile = vec![[Shade::default(); BLOCKS]; count];
-        let mut floors = vec![0; count];
+        let mut transverse = vec![(0, 0); count];
         for (i, blocks) in profile.iter_mut().enumerate() {
             let mut lows = [0; BLOCKS];
             for (k, block) in blocks.iter_mut().enumerate() {
@@ -261,7 +265,7 @@ impl Axis {
                         .depth;
                 }
             }
-            floors[i] = *lows.select_nth_unstable(BLOCKS / 4).1;
+            transverse[i].1 = *lows.select_nth_unstable(BLOCKS / 4).1;
         }
         // Search a narrow corridor around the calibrated direction in every stretch.
         let present: Vec<_> = (0..count)
@@ -308,9 +312,10 @@ impl Axis {
         // For color voting even an isolated or partly covered straight stroke
         // is weak evidence. Broad occupied bands can instead be a dense signal.
         let mut straight = Vec::with_capacity(count);
-        for mut blocks in profile {
+        for (mut blocks, pixel) in profile.into_iter().zip(&mut transverse) {
             blocks.sort_unstable_by_key(|s| s.depth);
             let shade = blocks[BLOCKS / 2];
+            pixel.0 = shade.depth; // White padding around a ruling can contain genuine curve ink.
             let matching = blocks
                 .iter()
                 .filter(|s| s.depth >= MIN_INK && shade.matches(s.rgb, bg, shade.depth / 2))
@@ -328,7 +333,7 @@ impl Axis {
             .collect();
         Self {
             first,
-            floors,
+            profile: transverse,
             straight,
             dots,
             mask: vec![(Shade::default(), 0); count],
@@ -395,13 +400,17 @@ impl Axis {
                     .any(|v| v.abs() >= MIN_PROFILE_WIDTH * f32::from(core.depth));
                 let shift = if resolved { offset } else { 0 };
                 for j in band.pixels.clone() {
-                    let floor = if direct && (measured || resolved) {
-                        let Some(&floor) =
-                            j.checked_add_signed(shift).and_then(|i| self.floors.get(i))
+                    let floor = if direct {
+                        let Some(&(depth, floor)) = j
+                            .checked_add_signed(shift)
+                            .and_then(|i| self.profile.get(i))
                         else {
                             continue;
                         };
-                        floor
+                        if depth < MIN_INK {
+                            continue;
+                        }
+                        if measured || resolved { floor } else { 0 }
                     } else {
                         0
                     };
@@ -479,5 +488,37 @@ impl Guides {
         ) || [self.cols.at(s), self.rows.at(t)]
             .iter()
             .any(|(g, floor)| g.matches(rgb, self.bg, *floor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn shade_variation_on_a_solid_stroke_is_not_a_dotted_ruling() -> Result<()> {
+        let image = RgbImage::from_fn(100, 80, |x, y| {
+            Rgb([match x {
+                42 => {
+                    if y % 4 < 2 {
+                        100
+                    } else {
+                        116
+                    }
+                }
+                75 if y % 4 < 2 => 100,
+                _ => 255,
+            }; 3])
+        });
+        let area = [[0., 0.], [100., 0.], [100., 80.], [0., 80.]];
+        let region = Region::new(&image, &area)?;
+        let mut frame = Frame::new(area[3], area[2], area[0])?;
+        frame.origin = [50.5, 40.5];
+        let guides = Guides::new(&region, frame);
+        assert!(guides.dotted(75, 32, [100; 3], 12).0);
+        assert!(!guides.dotted(42, 32, [100; 3], 12).0);
+        Ok(())
     }
 }

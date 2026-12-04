@@ -3,6 +3,7 @@
 use crate::profile::{Strip, centroid};
 type Point = [f64; 2];
 
+const MIN_SLOPE_INK: f64 = 0.15; // A fitted slope needs visible pigment in every interior cross section.
 const MIN_FIT_ROWS: usize = 4; // A straight side needs several independent observations.
 const MAX_TIP_EXTENSION: i64 = 6; // Without tilt a rounded cap can extend by only a few scanned rows.
 const END_DRIFT: f64 = 1.5; // Limit extrapolation beyond the first and last measured row.
@@ -198,7 +199,11 @@ fn slope(strip: Strip<'_>, levels: [Option<(Point, f64)>; 2]) -> Option<[Point; 
         if !SLOPE_INTERIOR.contains(&u) {
             continue;
         }
-        rows.push([centroid(strip.section(y, 0))?.0, y as f64]);
+        let (x, mass) = centroid(strip.section(y, 0))?;
+        if mass < MIN_SLOPE_INK {
+            return None;
+        }
+        rows.push([x, y as f64]);
     }
     let line = straight(&rows)?;
     let ends = [
@@ -247,6 +252,9 @@ pub(crate) fn fit(strip: Strip<'_>, ends: [(Point, f64); 2]) -> Option<Vec<Point
     let (low, high) = (lo + strip.width / 2., hi - strip.width / 2.);
     let (below, above) = (left.min(right) - low, high - left.max(right));
     let tol = (strip.width + 0.4).max(1.5); // A peak clears the adjoining plateau by its pen width and fringe.
+    if below > tol && above > tol {
+        return None;
+    }
     let mut tip = if below > tol {
         low
     } else if above > tol {
@@ -378,4 +386,68 @@ pub(crate) fn fit(strip: Strip<'_>, ends: [(Point, f64); 2]) -> Option<Vec<Point
         out.extend(centerline(&mut legs[1], tip, right, strip.drift)?);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RgbImage, TraceParams, profile::runs};
+    use image::Rgb;
+
+    #[test]
+    fn a_stroke_extending_past_both_levels_is_not_one_peak() {
+        let image = RgbImage::from_fn(9, 64, |x, y| {
+            Rgb([if x == 4 && (10..=52).contains(&y) {
+                0
+            } else {
+                255
+            }; 3])
+        });
+        let sample = |x: i64, y: i64| {
+            image
+                .get_pixel_checked(x as u32, y as u32)
+                .map_or(0., |p| 1. - f32::from(p[0]) / 255.)
+        };
+        let column = runs((0..64).map(|y| (y, sample(4, y))), &TraceParams::default());
+        let strip = Strip {
+            runs: &column,
+            first: 4,
+            width: 1.,
+            drift: 0.,
+            sample: &sample,
+        };
+        assert!(fit(strip, [([3., 30.], 0.), ([5., 40.], 0.)]).is_none());
+    }
+
+    #[test]
+    fn a_faint_cross_section_cannot_support_a_steep_side() {
+        let image = RgbImage::from_fn(12, 54, |x, y| {
+            let center = 2. + f64::from(y) / 8.;
+            let mut coverage = (1. - (f64::from(x) - center).abs()).max(0.);
+            if y == 25 {
+                coverage *= 0.10;
+            }
+            Rgb([(255. * (1. - coverage)).round() as u8; 3])
+        });
+        let sample = |x: i64, y: i64| {
+            image
+                .get_pixel_checked(x as u32, y as u32)
+                .map_or(0., |p| 1. - f32::from(p[0]) / 255.)
+        };
+        let params = TraceParams {
+            weak_threshold: 0.01,
+            ..Default::default()
+        };
+        let columns: Vec<_> = (2..=9)
+            .flat_map(|x| runs((0..54).map(|y| (y, sample(x, y))), &params))
+            .collect();
+        let strip = Strip {
+            runs: &columns,
+            first: 2,
+            width: 1.,
+            drift: 0.,
+            sample: &sample,
+        };
+        assert!(slopes(strip, [Some(([2., 2.], 0.)), Some(([9., 52.], 0.))]).is_none());
+    }
 }

@@ -126,10 +126,11 @@ pub(crate) fn stroke(
     frame: &crate::Frame,
     guides: &crate::guides::Guides,
     params: &crate::TraceParams,
+    include_levels: bool,
 ) -> Option<([u8; 3], f32)> {
     let background = region.background;
     let bg = background.map(|v| v as f32);
-    let paper = background.map(|v| v.round() as u8);
+    const PAPER_NOISE: f32 = 10.; // Small deviations from paper can be scan noise.
     let hint = params.line_color.map(|rgb| Ink::new(rgb, bg));
     let mut columns = Vec::new();
     let mut sampled = 0;
@@ -144,7 +145,9 @@ pub(crate) fn stroke(
                 continue;
             };
             inside = true;
-            if rgb == paper || guides.is_ruling(x, y, rgb) {
+            if (0..3).all(|c| (f32::from(rgb[c]) - bg[c]).abs() < PAPER_NOISE)
+                || guides.is_ruling(x, y, rgb)
+            {
                 continue;
             }
             let ink = Ink::new(rgb, bg);
@@ -174,8 +177,8 @@ pub(crate) fn stroke(
         columns.push(votes);
     }
     let min_votes = sampled.div_ceil(MIN_COVERAGE_DIVISOR).max(1);
-    // A constant signal can contribute its straight sections when there are few other votes.
-    let use_levels = clear_columns < min_votes;
+    // Count plateau ink on the second vote or when little ink remains away from straight lines.
+    let use_levels = include_levels || clear_columns < min_votes;
     let mut colors = Vec::new();
     let mut neutral = Vec::new();
     for [[mut color, mut gray], [flat_color, flat_gray]] in columns {

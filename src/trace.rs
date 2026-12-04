@@ -120,10 +120,10 @@ pub fn trace(
         lattice.u = [lattice.u[0].signum(), 0.];
         lattice.v = [0., lattice.v[1].signum()];
     }
-    let mut ink = stroke(&region, &lattice, &guides, params);
+    let mut ink = stroke(&region, &lattice, &guides, params, false);
     let contrast = ink.map_or(0., |(rgb, _)| crate::color::contrast(background, rgb));
     if guides.spines.restore_level(contrast) {
-        ink = stroke(&region, &lattice, &guides, params);
+        ink = stroke(&region, &lattice, &guides, params, false);
     }
     let follow = |(color, peak)| trace_color(&region, &guides, area, lattice, color, peak, params);
     let primary = ink.map(follow).filter(|t| !t.parts.is_empty());
@@ -138,13 +138,13 @@ pub fn trace(
         let filled: f64 = t.filled.iter().map(|&[a, b]| length(a, b)).sum();
         filled > total - filled
     };
-    // A supplied hue may follow a ruling, with most of its length reconstructed.
-    if params.line_color.is_some() && primary.as_ref().is_none_or(mostly_filled) {
+    // A path made mostly of fills may follow dots. Vote again including the long plateaus.
+    if primary.as_ref().is_none_or(mostly_filled) {
         let auto = TraceParams {
             line_color: None,
             ..*params
         };
-        if let Some(next) = stroke(&region, &lattice, &guides, &auto)
+        if let Some(next) = stroke(&region, &lattice, &guides, &auto, true)
             && primary.as_ref().is_none_or(|t| t.line_color != next.0)
         {
             let alternate = follow(next);
@@ -308,6 +308,155 @@ mod tests {
     }
     fn frame() -> Result<Frame> {
         Ok(Frame::new([1.2, 21.3], [19.7, 21.3], [4., 0.])?)
+    }
+
+    fn full_image(image: &RgbImage, color: Option<[u8; 3]>) -> Result<Trace> {
+        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+        let area = [[0., 0.], [w, 0.], [w, h], [0., h]];
+        let frame = Frame::new(area[3], area[2], area[0])?;
+        Ok(trace(
+            image,
+            &frame,
+            &area,
+            &TraceParams {
+                line_color: color,
+                ..Default::default()
+            },
+        )?)
+    }
+
+    #[test]
+    fn auto_recovers_long_plateau_among_colored_dots() -> Result<()> {
+        let orange = [238, 91, 19];
+        let image = RgbImage::from_fn(128, 80, |x, y| {
+            Rgb(
+                if y == if x < 91 { 24 } else { 41 } || x == 91 && (24..=41).contains(&y) {
+                    orange
+                } else if y % 17 == 5 && x % 5 == 0 || x % 21 == 6 && y % 5 == 0 {
+                    [151, 192, 210]
+                } else {
+                    [255; 3]
+                },
+            )
+        });
+        let result = full_image(&image, None)?;
+        assert_eq!(result.line_color, orange);
+        assert_eq!(result.parts.len(), 1);
+        let path = &result.parts[0];
+        assert!(path[0][0] < 2. && path.last().unwrap()[0] > 125.);
+        assert!(
+            path.iter().all(|&[x, y]| (x - 91.5).abs() < 1.
+                || (y - if x < 91.5 { 24.5 } else { 41.5 }).abs() < 1.)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn near_white_paper_noise_is_not_a_curve() -> Result<()> {
+        let image = RgbImage::from_fn(128, 80, |x, y| {
+            Rgb(if (x + 2 * y) % 4 == 0 && y == 18 + x % 25 {
+                [247, 251, 255]
+            } else {
+                [255; 3]
+            })
+        });
+        assert!(full_image(&image, None)?.parts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn oblique_background_ridges_preserve_a_subpixel_peak_tip() -> Result<()> {
+        use rstar::{PointDistance, primitives::Line};
+        let tip = [57.81, 10.28];
+        let vertices = [
+            [3., 49.],
+            [tip[0] - 5.3, 49.],
+            tip,
+            [tip[0] + 3.05, 49.],
+            [125., 49.],
+        ];
+        let image = RgbImage::from_fn(128, 80, |x, y| {
+            let pixel = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+            let distance = vertices
+                .windows(2)
+                .map(|v| Line::new(v[0], v[1]).distance_2(&pixel))
+                .fold(f64::INFINITY, f64::min)
+                .sqrt();
+            let paper = if (y + (pixel[0] * 8.36 / 128.).round() as u32) % 16 == 1 {
+                175.
+            } else {
+                255.
+            };
+            let coverage = (0.95 - distance).clamp(0., 1.);
+            Rgb([15., 39., 224.]
+                .map(|ink| (paper * (1. - coverage) + ink * coverage).round() as u8))
+        });
+        let result = full_image(&image, Some([15, 39, 224]))?;
+        assert_eq!(result.parts.len(), 1);
+        assert!(
+            result.parts[0]
+                .iter()
+                .any(|p| (p[0] - tip[0]).hypot(p[1] - tip[1]) <= 1.)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gray_stroke_crosses_dark_rulings_without_fills() -> Result<()> {
+        let image = RgbImage::from_fn(128, 80, |x, y| {
+            let on_grid = x % 25 == 14 && y % 7 != 0;
+            let on_line = y == 16 + x / 4;
+            let gray = match (on_grid, on_line) {
+                (true, true) => 42,
+                (true, false) => 75,
+                (false, true) => 145,
+                _ => 255,
+            };
+            Rgb([gray; 3])
+        });
+        let result = full_image(&image, Some([145; 3]))?;
+        assert_eq!(result.parts.len(), 1);
+        assert!(result.filled.is_empty());
+        assert!(
+            result.parts[0]
+                .iter()
+                .all(|&[x, y]| (y - (16. + x / 4.)).abs() < 1.5)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn short_step_next_to_a_dotted_level_keeps_both_corners() -> Result<()> {
+        let image = RgbImage::from_fn(128, 80, |x, y| {
+            let grid = (y + 1) % 20 == 0 && x % 4 < 3;
+            let level = if x < 39 {
+                29
+            } else if x < 57 {
+                20
+            } else {
+                49
+            };
+            let line = y == level
+                || x == 39 && (20..=29).contains(&y)
+                || x == 57 && (20..=49).contains(&y);
+            Rgb([match (grid, line) {
+                (true, true) => 42,
+                (true, false) => 75,
+                (false, true) => 145,
+                _ => 255,
+            }; 3])
+        });
+        let result = full_image(&image, Some([145; 3]))?;
+        assert_eq!(result.parts.len(), 1);
+        for x in [39.5, 57.5] {
+            assert!(
+                result.parts[0]
+                    .iter()
+                    .any(|p| (p[0] - x).hypot(p[1] - 20.5) <= 1.)
+            );
+        }
+        assert!(result.filled.is_empty());
+        Ok(())
     }
 
     fn sample_curve(ink: impl Fn(u32, u32) -> bool) -> Result<Trace> {

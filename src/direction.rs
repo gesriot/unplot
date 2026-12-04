@@ -138,6 +138,7 @@ pub(crate) fn measured_frame(region: &Region<'_>, frame: Frame) -> Frame {
     let mut estimates = Vec::new();
     rows.slopes(best.1, 1., &mut estimates);
     cols.slopes(-best.1, -1., &mut estimates);
+    estimates.retain(|(s, _)| (s - clicked).abs() * length <= f64::from(MAX_DRIFT));
     if estimates.len() < 2 {
         return frame;
     }

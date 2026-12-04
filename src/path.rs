@@ -1,4 +1,4 @@
-use crate::{Frame, TraceParams, profile::Run};
+use crate::{TraceParams, profile::Run};
 
 // Seven pixels per side distinguish a rectangle from the corners of a thick step.
 const MIN_BOX_SIDE: usize = 7;
@@ -106,50 +106,4 @@ pub(crate) fn viterbi(
         state = history[i][state];
     }
     selected
-}
-
-pub(crate) fn polylines(
-    selected: &[Option<Run>],
-    first: i64,
-    lattice: &Frame,
-    width: f64,
-) -> Vec<Vec<[f64; 2]>> {
-    let mut parts = Vec::new();
-    let mut part = Vec::new();
-    let mut previous_t: Option<f64> = None;
-    for (i, run) in selected.iter().enumerate() {
-        let Some(run) = run else {
-            if !part.is_empty() {
-                parts.push(std::mem::take(&mut part));
-            }
-            previous_t = None;
-            continue;
-        };
-        let s = first as f64 + i as f64;
-        let end = if run.hi - run.lo > (2.5 * width + 1.).max(3.) {
-            let mut a = run.lo + width / 2.;
-            let mut b = run.hi - width / 2.;
-            let reverse = if let Some(last) = previous_t {
-                (b - last).abs() < (a - last).abs()
-            } else {
-                selected
-                    .get(i + 1)
-                    .and_then(|run| *run)
-                    .is_some_and(|r| (a - r.center).abs() < (b - r.center).abs())
-            };
-            if reverse {
-                std::mem::swap(&mut a, &mut b);
-            }
-            part.push(lattice.to_pixel([s, a]));
-            b
-        } else {
-            run.center
-        };
-        part.push(lattice.to_pixel([s, end]));
-        previous_t = Some(end);
-    }
-    if !part.is_empty() {
-        parts.push(part);
-    }
-    parts
 }

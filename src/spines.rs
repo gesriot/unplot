@@ -27,6 +27,8 @@ struct Sample {
 
 #[derive(Clone, Copy)]
 struct Side {
+    support: usize,
+    chroma: u8,
     center: f64,
     drift: f64,
     flank: f64,
@@ -146,6 +148,8 @@ fn measure_side(
     let mid = hits.len() / 2;
     let depth = hits.select_nth_unstable_by_key(mid, |p| p.depth).1.depth;
     Some(Side {
+        support: hits.len(),
+        chroma: 0,
         center,
         drift,
         flank,
@@ -176,13 +180,30 @@ impl Spines {
                 {
                     return None;
                 }
-                measure_side(bounds[axis], bounds[1 - axis], hi == 1, |q, p| {
+                let mut side = measure_side(bounds[axis], bounds[1 - axis], hi == 1, |q, p| {
                     let [s, t] = if axis == 0 { [q, p] } else { [p, q] };
                     let (x, y, rgb) = region.nearest(frame, s, t)?;
                     let st = frame.to_axes([f64::from(x) + 0.5, f64::from(y) + 0.5]);
                     let depth = (0..3).map(|c| rgb[c].abs_diff(bg[c])).max()?;
                     Some(([st[axis], st[1 - axis]], depth))
-                })
+                })?;
+                let mut colors = Vec::new();
+                for j in 0..16 {
+                    let z = (j as f64 + 0.5) / 16.;
+                    let along = bounds[1 - axis];
+                    let p = along[0] + z * (along[1] - along[0]);
+                    let d = side.center + side.drift * (z - 0.5);
+                    let q = bounds[axis][hi] + if hi == 0 { d } else { -d };
+                    let [s, t] = if axis == 0 { [q, p] } else { [p, q] };
+                    if let Some((_, _, rgb)) = region.nearest(frame, s, t) {
+                        colors.push(rgb.iter().max()? - rgb.iter().min()?);
+                    }
+                }
+                if !colors.is_empty() {
+                    let n = colors.len() / 2;
+                    side.chroma = *colors.select_nth_unstable(n).1;
+                }
+                Some(side)
             })
         });
         // In small regions limit the edge strip to a tenth of the plot span.
@@ -240,7 +261,7 @@ impl Spines {
         restored
     }
 
-    pub(crate) fn outside(&self, st: [f64; 2]) -> bool {
+    pub(crate) fn outside(&self, st: [f64; 2], chroma: u8) -> bool {
         for (axis, pair) in self.sides.iter().enumerate() {
             let along = self.bounds[1 - axis];
             let z = (st[1 - axis] - along[0]) / (along[1] - along[0]).max(1.) - 0.5;
@@ -252,6 +273,13 @@ impl Spines {
                         self.bounds[axis][1] - st[axis]
                     };
                     if inside <= side.center + side.drift * z + side.flank {
+                        // Distinct pigment, especially a short colored limb beside a
+                        // neutral frame, can remain visible within the fitted strip.
+                        if chroma > side.chroma.saturating_add(18)
+                            || (chroma > 32 && side.support < SLICES * 3 / 4)
+                        {
+                            continue;
+                        }
                         return true;
                     }
                 }

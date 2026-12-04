@@ -124,6 +124,7 @@ pub(crate) fn stroke(
     frame: &crate::Frame,
     guides: &crate::guides::Guides,
     params: &crate::TraceParams,
+    include_levels: bool,
 ) -> Option<([u8; 3], f32)> {
     let background = region.background;
     let bg = background.map(|v| v as f32);
@@ -200,7 +201,7 @@ pub(crate) fn stroke(
     let min_votes = sampled.div_ceil(MIN_COVERAGE_DIVISOR).max(1);
     // Prefer changing ordinates across the plot. A lone constant level still
     // supplies the stroke when no coherent alternative spans enough columns.
-    if clear_columns < min_votes {
+    if include_levels || clear_columns < min_votes {
         colors = all_colors
             .into_iter()
             .filter(|v| v.chroma >= VOTE_CHROMA)

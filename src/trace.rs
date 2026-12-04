@@ -78,13 +78,54 @@ impl AlphaMap {
                 }
             }
         }
-        Self {
+        let mut map = Self {
             x: region.xs.start,
             y: region.ys.start,
             width,
             height,
             values,
+        };
+        if guides.frame.u[0] != 0. && guides.frame.u[1] != 0. {
+            // Restore observed stroke pigment at a tilted ruling only where
+            // visible ink on opposite sides establishes a local crossing.
+            let mut restore = Vec::new();
+            for (row, y) in region.rows.iter().zip(region.ys.clone()) {
+                for x in row.clone() {
+                    let i = (x - map.x) as i64;
+                    let j = (y - map.y) as i64;
+                    if map.get(i, j) > 0. {
+                        continue;
+                    }
+                    let a = mixture.alpha(region.image.get_pixel(x, y).0);
+                    if a < 0.42 {
+                        continue;
+                    }
+                    for (dx, dy) in [
+                        (1, 0),
+                        (1, 1),
+                        (0, 1),
+                        (1, -1),
+                        (2, 1),
+                        (2, -1),
+                        (1, 2),
+                        (1, -2),
+                    ] {
+                        if (2..=4).any(|d| {
+                            map.get(i + dx * d, j + dy * d) > 0.5
+                                && map.get(i - dx * d, j - dy * d) > 0.5
+                        }) {
+                            restore.push((j as usize * width + i as usize, a));
+                            break;
+                        }
+                    }
+                }
+            }
+            for (index, a) in restore {
+                map.values[index] = a;
+            }
         }
+        crate::legend::suppress(region, &mut map.values);
+        map
     }
 
     fn get(&self, x: i64, y: i64) -> f32 {
@@ -136,33 +177,64 @@ pub fn trace(
         lattice.u = [lattice.u[0].signum(), 0.];
         lattice.v = [0., lattice.v[1].signum()];
     }
-    let mut ink = stroke(&region, &lattice, &guides, params);
+    let mut ink = stroke(&region, &lattice, &guides, params, false);
     let contrast = ink.map_or(0., |(rgb, _)| {
         (0..3)
             .map(|c| (background[c] - f64::from(rgb[c])).abs())
             .fold(0., f64::max)
     });
     if guides.spines.restore_level(contrast) {
-        ink = stroke(&region, &lattice, &guides, params);
+        ink = stroke(&region, &lattice, &guides, params, false);
     }
-    let Some((line_color, peak)) = ink else {
-        return Ok(Trace {
-            parts: Vec::new(),
-            background,
-            line_color: params
-                .line_color
-                .unwrap_or(background.map(|c| c.round() as u8)),
-            width: 0.,
-        });
+    let auto = TraceParams {
+        line_color: None,
+        ..*params
     };
+    // A nominal hue may be completely lost in compression. A long level can
+    // also have lost the first vote to a tinted ruling and left no usable path.
+    for attempt in 0..2 {
+        let color = if attempt == 0 {
+            ink
+        } else {
+            stroke(&region, &lattice, &guides, &auto, true)
+        };
+        if let Some((line_color, peak)) = color {
+            let traced = trace_color(&region, &guides, area, lattice, line_color, peak, params);
+            if !traced.parts.is_empty() {
+                return Ok(traced);
+            }
+        }
+    }
+    Ok(Trace {
+        parts: Vec::new(),
+        background,
+        line_color: params
+            .line_color
+            .unwrap_or(background.map(|c| c.round() as u8)),
+        width: 0.,
+    })
+}
+
+fn trace_color(
+    region: &Region<'_>,
+    guides: &Guides,
+    area: &[[f64; 2]; 4],
+    lattice: Frame,
+    line_color: [u8; 3],
+    peak: f32,
+    params: &TraceParams,
+) -> Trace {
+    let background = region.background;
+    let direct = lattice.u[1] == 0.;
+    let anchor = [region.image.width() / 2, region.image.height() / 2];
     let params = &TraceParams {
         weak_threshold: params.weak_threshold * peak,
         strong_threshold: params.strong_threshold * peak,
         ..*params
     };
     let map = AlphaMap::build(
-        &region,
-        &guides,
+        region,
+        guides,
         &Mixture::new(background, line_color, params.color_tolerance),
     );
     let polygon = area.map(|p| lattice.to_axes(p));
@@ -200,13 +272,26 @@ pub fn trace(
     path::exclude_boxes(&mut columns);
     let selected = path::viterbi(&columns, params, peak);
     let width = line_width(&selected, first, sample, params);
-    let parts = path::polylines(&selected, first, &lattice, width);
-    Ok(Trace {
+    let parts = crate::vertical::polylines(
+        &selected,
+        first,
+        &lattice,
+        width,
+        sample,
+        guides
+            .frame
+            .v
+            .iter()
+            .zip(lattice.u)
+            .map(|(a, b)| a * b)
+            .sum::<f64>(),
+    );
+    Trace {
         parts,
         background,
         line_color,
         width,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +374,107 @@ mod tests {
                 ]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vertical_center_uses_transverse_coverage_once() -> Result<()> {
+        for (center, width) in [(14.5_f64, 3_f64), (10.3, 1.)] {
+            let im = RgbImage::from_fn(32, 24, |x, y| {
+                let x = f64::from(x);
+                let coverage =
+                    ((x + 1.).min(center + width / 2.) - x.max(center - width / 2.)).clamp(0., 1.);
+                let horizontal = (x + 0.5 < center && (f64::from(y) - 4.).abs() < width / 2.)
+                    || (x + 0.5 >= center && (f64::from(y) - 19.).abs() < width / 2.);
+                let a = if horizontal {
+                    1.
+                } else if (4..=19).contains(&y) {
+                    coverage
+                } else {
+                    0.
+                };
+                let pale = (255. * (1. - a)).round() as u8;
+                Rgb([pale, pale, 255])
+            });
+            let r = trace(&im, &frame()?, &AREA, &params())?;
+            let changes: Vec<_> = r
+                .parts
+                .iter()
+                .flat_map(|p| p.windows(2))
+                .filter(|w| (w[0][1] - w[1][1]).abs() > 5.)
+                .collect();
+            assert_eq!(changes.len(), 1);
+            for p in changes[0] {
+                assert!((p[0] - center).abs() < 0.1, "{p:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_column_peak_keeps_tip_and_returns_to_level() -> Result<()> {
+        let im = RgbImage::from_fn(48, 40, |x, y| {
+            Rgb(if y == 28 || x == 22 && (8..=28).contains(&y) {
+                BLUE
+            } else {
+                [255; 3]
+            })
+        });
+        let a = [[0., 0.], [48., 0.], [48., 40.], [0., 40.]];
+        let r = trace(&im, &frame()?, &a, &params())?;
+        assert!(r.parts[0].windows(3).any(|w| (w[0][1] - 28.5).abs() < 1.
+            && (w[1][1] - 8.5).abs() < 1.
+            && (w[2][1] - 28.5).abs() < 1.
+            && (w[0][0] - w[2][0]).abs() < 0.2));
+        Ok(())
+    }
+
+    #[test]
+    fn step_over_or_beside_a_vertical_ruling() -> Result<()> {
+        for at in [30, 32] {
+            let im = RgbImage::from_fn(96, 64, |x, y| {
+                Rgb(
+                    if y == if x < at { 14 } else { 48 } || x == at && (14..=48).contains(&y) {
+                        BLUE
+                    } else if x % 20 == 10 || y % 16 == 0 {
+                        [175; 3]
+                    } else {
+                        [255; 3]
+                    },
+                )
+            });
+            let a = [[0., 0.], [96., 0.], [96., 64.], [0., 64.]];
+            let r = trace(&im, &frame()?, &a, &TraceParams::default())?;
+            assert_eq!(r.parts.len(), 1);
+            assert!(r.parts[0].windows(2).any(
+                |w| w[0] == [f64::from(at) + 0.5, 14.5] && w[1] == [f64::from(at) + 0.5, 48.5]
+            ));
+            assert!(r.parts[0].iter().all(|p| (14.4..48.6).contains(&p[1])));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn steep_colored_start_beside_side() -> Result<()> {
+        let im = RgbImage::from_fn(120, 80, |x, y| {
+            Rgb(
+                if (x == 5 && (8..=66).contains(&y)) || (5..115).contains(&x) && y == 66 {
+                    BLUE
+                } else if x == 3 || x == 117 || y == 2 || y == 77 {
+                    [45; 3]
+                } else {
+                    [255; 3]
+                },
+            )
+        });
+        let a = [[0., 0.], [120., 0.], [120., 80.], [0., 80.]];
+        let r = trace(&im, &frame()?, &a, &TraceParams::default())?;
+        assert!(
+            r.parts
+                .iter()
+                .flatten()
+                .any(|p| (p[0] - 5.5).abs() < 1. && (p[1] - 8.5).abs() < 1.)
+        );
         Ok(())
     }
 
@@ -406,12 +592,56 @@ mod tests {
         });
         let r = trace(&image, &frame()?, &AREA, &TraceParams::default())?;
         assert_eq!(r.parts.len(), 1);
-        assert_eq!(r.parts[0].len(), 33);
+        assert_eq!(r.parts[0].len(), 34);
+        assert_eq!(
+            &r.parts[0][22..25],
+            &[[22.5, 16.5], [22.5, 6.5], [22.5, 16.5]]
+        );
         assert_eq!(r.parts[0][8], [8.5, 16.5]);
         assert!(r.parts[0].contains(&[22.5, 6.5]));
         Ok(())
     }
 
+    #[test]
+    fn detached_swatch_inside_a_rounded_legend_is_excluded() -> Result<()> {
+        let im = RgbImage::from_fn(128, 64, |x, y| {
+            Rgb(
+                if y == 32 && !(50..110).contains(&x) || y == 25 && (56..77).contains(&x) {
+                    BLUE
+                } else if ((y == 18 || y == 40) && (52..108).contains(&x))
+                    || ((x == 50 || x == 109) && (20..39).contains(&y))
+                {
+                    [192; 3]
+                } else {
+                    [255; 3]
+                },
+            )
+        });
+        let area = [[0., 0.], [128., 0.], [128., 64.], [0., 64.]];
+        let r = trace(&im, &frame()?, &area, &params())?;
+        assert!(r.parts.iter().flatten().all(|p| (p[1] - 32.5).abs() < 0.1));
+        assert!(r.parts.iter().flatten().any(|p| p[0] > 122.));
+        Ok(())
+    }
+
+    #[test]
+    fn neutral_rendering_of_a_nominal_blue_stroke() -> Result<()> {
+        let im = RgbImage::from_fn(32, 24, |_, y| {
+            Rgb(if y == 12 { [142; 3] } else { [255; 3] })
+        });
+        let r = trace(
+            &im,
+            &frame()?,
+            &AREA,
+            &TraceParams {
+                line_color: Some([32, 46, 66]),
+                ..params()
+            },
+        )?;
+        assert_eq!(r.parts[0].len(), 32);
+        assert_eq!(r.line_color, [142; 3]);
+        Ok(())
+    }
     #[test]
     fn hidden_curve_leaves_a_gap_inside_a_legend_border() -> Result<()> {
         let image = RgbImage::from_fn(96, 32, |x, y| {

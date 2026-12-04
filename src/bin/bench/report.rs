@@ -148,3 +148,75 @@ pub(super) fn worst(cases: &[Case], n: usize, folder: Option<&Path>) -> Result<(
     }
     Ok(())
 }
+
+pub(super) fn compare(cases: &[Case], path: &Path) -> Result<()> {
+    use std::collections::BTreeMap;
+    let mut csv = csv::Reader::from_path(path)?;
+    let headers = csv.headers()?;
+    let field = |name: &str| {
+        headers
+            .iter()
+            .position(|h| h == name)
+            .with_context(|| format!("В CSV нет столбца «{name}»"))
+    };
+    let (id, complete, false_len) = (
+        field("Эталон")?,
+        field(super::COLUMNS[3])?,
+        field(super::COLUMNS[4])?,
+    );
+    let mut old = BTreeMap::new();
+    for record in csv.records() {
+        let r = record?;
+        let parse = |i: usize| -> Result<Option<f64>> {
+            if r[i].is_empty() {
+                return Ok(None);
+            }
+            let v: f64 = r[i].parse().context("Некорректная доля в CSV")?;
+            anyhow::ensure!((0.0..=100.).contains(&v), "Доля в CSV вне диапазона");
+            Ok(Some(v))
+        };
+        anyhow::ensure!(
+            old.insert(
+                std::path::PathBuf::from(&r[id]),
+                [parse(complete)?, parse(false_len)?]
+            )
+            .is_none(),
+            "Повтор эталона в CSV: {}",
+            &r[id]
+        );
+    }
+    println!("\nУхудшения относительно прошлого прогона");
+    println!("| Эталон | Теги | Полнота была, % | Стала, % | Ложные были, % | Стали, % |");
+    println!("|---|---|---:|---:|---:|---:|");
+    let mut new = 0;
+    let mut regressions = 0;
+    for c in cases {
+        let Some([before, wrong]) = old.remove(&c.path) else {
+            new += 1;
+            continue;
+        };
+        let m = &c.metrics;
+        let rate = |n: u64, d: u64| (d > 0).then(|| 100. * n as f64 / d as f64);
+        let after = rate(m.covered, m.samples);
+        let now = rate(m.false_samples, m.found_samples);
+        if before.zip(after).is_some_and(|(a, b)| a - b > 1.)
+            || wrong.zip(now).is_some_and(|(a, b)| b - a > 1.)
+        {
+            println!(
+                "| {} | {} | {} | {} | {} | {} |",
+                c.path.display(),
+                c.tags.join(", "),
+                super::display(before),
+                super::display(after),
+                super::display(wrong),
+                super::display(now)
+            );
+            regressions += 1;
+        }
+    }
+    println!(
+        "Ухудшений: {regressions}. Только в прошлом прогоне: {}. Только в текущем: {new}.",
+        old.len()
+    );
+    Ok(())
+}

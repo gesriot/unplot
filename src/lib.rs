@@ -3,12 +3,16 @@ mod color;
 mod direction;
 mod frame;
 mod guides;
+mod legend;
+mod limbs;
 mod path;
 mod profile;
 mod raster;
 mod region;
 mod spines;
+mod stairs;
 mod trace;
+mod vertical;
 
 pub use baseline::trace_baseline;
 pub use frame::Frame;

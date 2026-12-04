@@ -400,9 +400,11 @@ impl Guides {
     }
     pub(crate) fn is_ruling(&self, x: u32, y: u32, rgb: [u8; 3]) -> bool {
         let [s, t] = self.frame.to_axes([f64::from(x) + 0.5, f64::from(y) + 0.5]);
-        self.spines.outside([s, t])
-            || [self.cols.at(s), self.rows.at(t)]
-                .iter()
-                .any(|(g, floor)| g.matches(rgb, self.bg, *floor))
+        self.spines.outside(
+            [s, t],
+            rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]),
+        ) || [self.cols.at(s), self.rows.at(t)]
+            .iter()
+            .any(|(g, floor)| g.matches(rgb, self.bg, *floor))
     }
 }

@@ -1,5 +1,6 @@
 mod metrics;
 mod report;
+mod transitions;
 mod truth;
 
 use std::{
@@ -34,6 +35,7 @@ struct Case {
     part_count: usize,
     area: [truth::Point; 4],
     overlay_parts: Vec<Vec<truth::Point>>,
+    transitions: transitions::Transitions,
     metrics: Measurements,
     ms: f64,
 }
@@ -89,7 +91,17 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
     };
     let ms = start.elapsed().as_secs_f64() * 1000.;
     let metrics = measure(&found, &truth.curve, truth.tolerance);
+    let (exact, _) = truth.placement(&path, 0., 0.)?;
+    let transitions = transitions::measure(
+        &truth.family,
+        &truth.curve,
+        &found,
+        &exact,
+        truth.line.width,
+        truth.tolerance,
+    );
     Ok(Case {
+        transitions,
         path,
         family: truth.family,
         tags: truth.tags,
@@ -206,59 +218,59 @@ fn distortion(case: &Case) -> Option<&'static str> {
     })
 }
 
+fn display(value: Option<f64>) -> String {
+    value.map_or_else(|| "–".into(), |v| format!("{v:.3}"))
+}
+
 fn table(cases: &[Case]) {
+    let mut groups: Vec<(&str, Vec<&Case>)> = Vec::new();
+    let synthetic: Vec<_> = cases.iter().filter(|c| !c.real).collect();
+    let subset = |predicate: &dyn Fn(&Case) -> bool| {
+        synthetic.iter().copied().filter(|c| predicate(c)).collect()
+    };
+    groups.push(("все", synthetic.clone()));
+    for f in FAMILIES {
+        groups.push((f, subset(&|c| c.family == f)));
+    }
+    groups.push(("без искажений", subset(&|c| distortion(c).is_none())));
+    groups.push((
+        "без искажений со сглаживанием",
+        subset(&|c| distortion(c).is_none() && !c.tags.iter().any(|t| t == "aa-off")),
+    ));
+    for k in DISTORTIONS {
+        groups.push((k, subset(&|c| distortion(c) == Some(k))));
+    }
+    for tag in ["sparse", "neutral", "aa-off"] {
+        groups.push((tag, subset(&|c| c.tags.iter().any(|t| t == tag))));
+    }
+    groups.push((
+        "сетка темнее",
+        subset(&|c| c.tags.iter().any(|t| t == "grid-gray" || t == "grid-dark")),
+    ));
+    groups.push((
+        "legend/text",
+        subset(&|c| c.tags.iter().any(|t| t == "legend" || t == "text")),
+    ));
+    if cases.iter().any(|c| c.real) {
+        groups.push(("реальные", cases.iter().filter(|c| c.real).collect()));
+    }
     println!("| Группа | N | {} |", COLUMNS.join(" | "));
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
-    let synthetic = cases.iter().filter(|c| !c.real);
-    print_row("все", summarize(synthetic.clone()));
-    for family in FAMILIES {
-        print_row(
-            family,
-            summarize(synthetic.clone().filter(|c| c.family == family)),
-        );
+    for (name, cases) in &groups {
+        print_row(name, summarize(cases.iter().copied()));
     }
-    print_row(
-        "без искажений",
-        summarize(synthetic.clone().filter(|c| distortion(c).is_none())),
+    println!("\nПереходы ступенек и вершины пиков");
+    println!(
+        "| Группа | Эталон | Найденные | Совпало, % | Ложные, % | Медиана ΔX, px | p95 ΔX, px | Ошибка уровня, px | Вершины | Покрыто вершин, % |"
     );
-    for kind in DISTORTIONS {
-        print_row(
-            kind,
-            summarize(synthetic.clone().filter(|c| distortion(c) == Some(kind))),
-        );
-    }
-    for tag in ["sparse", "neutral"] {
-        print_row(
-            tag,
-            summarize(
-                synthetic
-                    .clone()
-                    .filter(|c| c.tags.iter().any(|t| t == tag)),
-            ),
-        );
-    }
-    print_row(
-        "aa-off",
-        summarize(
-            synthetic
-                .clone()
-                .filter(|c| c.tags.iter().any(|t| t == "aa-off")),
-        ),
-    );
-    print_row(
-        "сетка темнее",
-        summarize(
-            synthetic
-                .clone()
-                .filter(|c| c.tags.iter().any(|t| t == "grid-gray" || t == "grid-dark")),
-        ),
-    );
-    print_row(
-        "legend/text",
-        summarize(synthetic.filter(|c| c.tags.iter().any(|t| t == "legend" || t == "text"))),
-    );
-    if cases.iter().any(|c| c.real) {
-        print_row("реальные", summarize(cases.iter().filter(|c| c.real)));
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (name, cases) in groups {
+        if cases
+            .iter()
+            .any(|c| c.family == "step" || c.family == "spiky")
+        {
+            transitions::row(name, cases.into_iter());
+        }
     }
 }
 
@@ -300,6 +312,7 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
 fn run() -> Result<()> {
     let mut folders = Vec::new();
     let mut csv = None;
+    let mut compare = None;
     let mut options = Options {
         algorithm: Algorithm::Trace,
         color: Color::Auto,
@@ -311,7 +324,12 @@ fn run() -> Result<()> {
     let mut overlay = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--csv" {
+        if arg == "--compare" {
+            ensure!(compare.is_none(), "Параметр --compare указан дважды");
+            compare = Some(PathBuf::from(
+                args.next().context("После --compare укажите имя файла")?,
+            ));
+        } else if arg == "--csv" {
             ensure!(csv.is_none(), "Параметр --csv указан дважды");
             csv = Some(PathBuf::from(
                 args.next().context("После --csv укажите имя файла")?,
@@ -364,7 +382,7 @@ fn run() -> Result<()> {
             }
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
+                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--compare ФАЙЛ.csv] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
@@ -385,11 +403,15 @@ fn run() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| "../getdata/dist/truth".into());
     read_folder(&real, true, options, &mut cases)?;
+    table(&cases);
+    if let Some(path) = compare {
+        report::compare(&cases, &path)
+            .with_context(|| format!("Не удалось сравнить с {}", path.display()))?;
+    }
     if let Some(path) = csv {
         write_csv(&path, &cases)
             .with_context(|| format!("Не удалось записать CSV {}", path.display()))?;
     }
-    table(&cases);
     report::worst(&cases, worst, overlay.as_deref())
 }
 

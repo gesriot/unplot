@@ -1,7 +1,7 @@
 use super::truth::Point;
 use rstar::{PointDistance, RTree, primitives::Line};
 
-fn segment_index(parts: &[Vec<Point>]) -> RTree<Line<Point>> {
+pub(super) fn segment_index(parts: &[Vec<Point>]) -> RTree<Line<Point>> {
     let mut lines = Vec::new();
     for part in parts {
         if let [p] = part.as_slice() {

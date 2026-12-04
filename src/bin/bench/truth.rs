@@ -27,7 +27,7 @@ pub(crate) struct Truth {
 #[derive(Deserialize)]
 pub(crate) struct LineStyle {
     pub(crate) color: [u8; 3],
-    width: f64,
+    pub(crate) width: f64,
 }
 
 #[derive(Deserialize)]
@@ -53,9 +53,51 @@ struct Calibration {
 }
 
 impl Truth {
-    pub(crate) fn frame(&self) -> Result<unplot::Frame> {
+    /// Axes from the marks shifted by up to `jitter` px, and the search area the
+    /// window would build from those marks: the same rectangle in axis units.
+    pub(crate) fn placement(
+        &self,
+        name: &Path,
+        jitter: f64,
+        grow: f64,
+    ) -> Result<(unplot::Frame, [Point; 4])> {
         let c = &self.calibration;
-        Ok(unplot::Frame::new(c.origin.px, c.x_max.px, c.y_max.px)?)
+        let marks = [c.origin.px, c.x_max.px, c.y_max.px];
+        let name = name.file_name().context("У эталона нет имени файла")?;
+        // FNV-1a of the basename, followed by six reproducible uniform offsets.
+        let mut state = name
+            .as_encoded_bytes()
+            .iter()
+            .fold(0xcbf29ce484222325_u64, |h, b| {
+                (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+            });
+        let mut shift = |point: Point| {
+            point.map(|v| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                v + jitter * (2. * ((state >> 11) as f64 / (1_u64 << 53) as f64) - 1.)
+            })
+        };
+        let moved = marks.map(&mut shift);
+        let frame = unplot::Frame::new(moved[0], moved[1], moved[2])?;
+        if jitter == 0. && grow == 0. {
+            return Ok((frame, self.area));
+        }
+        let exact = unplot::Frame::new(marks[0], marks[1], marks[2])?;
+        let spans = |f: &unplot::Frame, m: [Point; 3]| [f.to_axes(m[1])[0], f.to_axes(m[2])[1]];
+        let [sx, sy] = spans(&exact, marks);
+        let [mx, my] = spans(&frame, moved);
+        let projected = self.area.map(|p| exact.to_axes(p));
+        let center: Point =
+            std::array::from_fn(|i| projected.iter().map(|p| p[i]).sum::<f64>() / 4.);
+        let area = projected.map(|[s, t]| {
+            frame.to_pixel([
+                s * mx / sx + (s - center[0]).signum() * grow,
+                t * my / sy + (t - center[1]).signum() * grow,
+            ])
+        });
+        Ok((frame, area))
     }
 
     pub(crate) fn read(path: &Path) -> Result<Self> {
@@ -140,6 +182,40 @@ mod tests {
         assert_eq!(truth.image, Path::new("../graph.png"));
         assert_eq!(truth.curve[0][1], [3., 4.]);
         assert_eq!(truth.tolerance, 0.5);
+        let (frame, area) = truth.placement(&path, 1., 0.)?;
+        let shifted = frame.to_pixel([0., 0.]);
+        assert_eq!(
+            shifted,
+            truth
+                .placement(Path::new("another/graph.json"), 1., 0.)?
+                .0
+                .to_pixel([0., 0.])
+        );
+        let (exact, exact_area) = truth.placement(&path, 0., 0.)?;
+        let original = exact.to_pixel([0., 0.]);
+        assert_eq!(exact_area, truth.area);
+        assert_ne!(shifted, original);
+        assert!(
+            shifted
+                .into_iter()
+                .zip(original)
+                .all(|(a, b)| (a - b).abs() <= 1.)
+        );
+        let (_, expanded) = truth.placement(&path, 1., 3.)?;
+        for (a, b) in area.iter().zip(expanded) {
+            for (before, after) in frame.to_axes(*a).into_iter().zip(frame.to_axes(b)) {
+                assert!(((before - after).abs() - 3.).abs() < 1e-9);
+            }
+        }
+        // The area stays a rectangle along the shifted axes and moves with the marks.
+        let corners = area.map(|p| frame.to_axes(p));
+        assert!((corners[0][1] - corners[1][1]).abs() < 1e-9);
+        assert!((corners[1][0] - corners[2][0]).abs() < 1e-9);
+        assert!(
+            area.iter()
+                .zip(truth.area)
+                .all(|(a, b)| { a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 4.) })
+        );
         Ok(())
     }
 }

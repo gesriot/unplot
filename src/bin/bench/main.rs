@@ -1,4 +1,5 @@
 mod metrics;
+mod report;
 mod truth;
 
 use std::{
@@ -27,6 +28,12 @@ struct Case {
     family: String,
     tags: Vec<String>,
     real: bool,
+    width: f64,
+    color: [u8; 3],
+    used_color: [u8; 3],
+    part_count: usize,
+    area: [truth::Point; 4],
+    overlay_parts: Vec<Vec<truth::Point>>,
     metrics: Measurements,
     ms: f64,
 }
@@ -37,7 +44,22 @@ enum Algorithm {
     Baseline,
 }
 
-fn run_case(path: PathBuf, real: bool, algorithm: Algorithm) -> Result<Case> {
+#[derive(Clone, Copy)]
+enum Color {
+    Auto,
+    Truth,
+}
+
+#[derive(Clone, Copy)]
+struct Options {
+    algorithm: Algorithm,
+    color: Color,
+    jitter: f64,
+    grow: f64,
+    overlays: bool,
+}
+
+fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
     let truth = Truth::read(&path)?;
     let image_path = path.with_file_name(&truth.image);
     let image = unplot::load(&image_path)?;
@@ -46,16 +68,24 @@ fn run_case(path: PathBuf, real: bool, algorithm: Algorithm) -> Result<Case> {
         "Размер {} не совпадает с эталоном",
         image_path.display()
     );
+    let (frame, area) = truth.placement(&path, options.jitter, options.grow)?;
     let start = Instant::now();
-    let found = match algorithm {
+    let (found, used_color) = match options.algorithm {
         Algorithm::Trace => {
             let params = unplot::TraceParams {
-                line_color: truth.line.color,
+                line_color: match options.color {
+                    Color::Truth => Some(truth.line.color),
+                    Color::Auto => None,
+                },
                 ..Default::default()
             };
-            unplot::trace(&image, &truth.frame()?, &truth.area, &params)?.parts
+            let traced = unplot::trace(&image, &frame, &area, &params)?;
+            (traced.parts, traced.line_color)
         }
-        Algorithm::Baseline => unplot::trace_baseline(&image, &truth.area, truth.line.color),
+        Algorithm::Baseline => (
+            unplot::trace_baseline(&image, &area, truth.line.color),
+            truth.line.color,
+        ),
     };
     let ms = start.elapsed().as_secs_f64() * 1000.;
     let metrics = measure(&found, &truth.curve, truth.tolerance);
@@ -64,17 +94,22 @@ fn run_case(path: PathBuf, real: bool, algorithm: Algorithm) -> Result<Case> {
         family: truth.family,
         tags: truth.tags,
         real,
+        width: truth.line.width,
+        color: truth.line.color,
+        used_color,
+        part_count: found.len(),
+        area,
+        overlay_parts: if options.overlays && !real {
+            found
+        } else {
+            Vec::new()
+        },
         metrics,
         ms,
     })
 }
 
-fn read_folder(
-    folder: &Path,
-    real: bool,
-    algorithm: Algorithm,
-    cases: &mut Vec<Case>,
-) -> Result<()> {
+fn read_folder(folder: &Path, real: bool, options: Options, cases: &mut Vec<Case>) -> Result<()> {
     let entries = match fs::read_dir(folder) {
         Err(err) if real && err.kind() == io::ErrorKind::NotFound => {
             println!(
@@ -104,7 +139,7 @@ fn read_folder(
     );
     for path in paths {
         let context = format!("Эталон {}", path.display());
-        cases.push(run_case(path, real, algorithm).context(context)?);
+        cases.push(run_case(path, real, options).context(context)?);
     }
     Ok(())
 }
@@ -192,12 +227,30 @@ fn table(cases: &[Case]) {
             summarize(synthetic.clone().filter(|c| distortion(c) == Some(kind))),
         );
     }
+    for tag in ["sparse", "neutral"] {
+        print_row(
+            tag,
+            summarize(
+                synthetic
+                    .clone()
+                    .filter(|c| c.tags.iter().any(|t| t == tag)),
+            ),
+        );
+    }
     print_row(
         "aa-off",
         summarize(
             synthetic
                 .clone()
                 .filter(|c| c.tags.iter().any(|t| t == "aa-off")),
+        ),
+    );
+    print_row(
+        "сетка темнее",
+        summarize(
+            synthetic
+                .clone()
+                .filter(|c| c.tags.iter().any(|t| t == "grid-gray" || t == "grid-dark")),
         ),
     );
     print_row(
@@ -214,7 +267,12 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
     let mut writer = csv::Writer::from_path(path)?;
-    writer.write_record(["Эталон", "Набор", "Семейство"].into_iter().chain(COLUMNS))?;
+    writer.write_record(
+        ["Эталон", "Набор", "Семейство"]
+            .into_iter()
+            .chain(COLUMNS)
+            .chain(["Цвет трассировки RGB", "Частей"]),
+    )?;
     for case in cases {
         let group = if case.real {
             "реальные"
@@ -231,6 +289,8 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
                 .values
                 .map(|v| v.map_or_else(String::new, |v| v.to_string())),
         );
+        row.push(format!("{:?}", case.used_color));
+        row.push(case.part_count.to_string());
         writer.write_record(row)?;
     }
     writer.flush()?;
@@ -240,7 +300,15 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
 fn run() -> Result<()> {
     let mut folders = Vec::new();
     let mut csv = None;
-    let mut algorithm = Algorithm::Trace;
+    let mut options = Options {
+        algorithm: Algorithm::Trace,
+        color: Color::Auto,
+        jitter: 0.,
+        grow: 0.,
+        overlays: false,
+    };
+    let mut worst = 20;
+    let mut overlay = None;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--csv" {
@@ -252,13 +320,52 @@ fn run() -> Result<()> {
             let name = args
                 .next()
                 .context("После --algo укажите trace или baseline")?;
-            algorithm = match name.to_str() {
+            options.algorithm = match name.to_str() {
                 Some("trace") => Algorithm::Trace,
                 Some("baseline") => Algorithm::Baseline,
                 _ => bail!("Неизвестный алгоритм: {}", name.to_string_lossy()),
             };
+        } else if arg == "--color" {
+            options.color = match args
+                .next()
+                .context("После --color укажите auto или truth")?
+                .to_str()
+            {
+                Some("truth") => Color::Truth,
+                Some("auto") => Color::Auto,
+                _ => bail!("Допустимые значения --color: auto, truth"),
+            };
+        } else if arg == "--worst" {
+            worst = args
+                .next()
+                .context("После --worst укажите количество")?
+                .to_string_lossy()
+                .parse()
+                .context("Некорректное количество картинок")?;
+        } else if arg == "--overlay" {
+            overlay = Some(PathBuf::from(
+                args.next().context("После --overlay укажите папку")?,
+            ));
+        } else if arg == "--jitter" || arg == "--grow" {
+            let distance: f64 = args
+                .next()
+                .context("Укажите расстояние в пикселях")?
+                .to_string_lossy()
+                .parse()
+                .context("Некорректное расстояние")?;
+            ensure!(
+                distance.is_finite() && distance >= 0.,
+                "Расстояние должно быть конечным и неотрицательным"
+            );
+            if arg == "--grow" {
+                options.grow = distance;
+            } else {
+                options.jitter = distance;
+            }
         } else if arg == "--help" || arg == "-h" {
-            println!("Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ]");
+            println!(
+                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
+            );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
             bail!("Неизвестный параметр: {}", arg.to_string_lossy());
@@ -269,20 +376,21 @@ fn run() -> Result<()> {
     if folders.is_empty() {
         folders.push("bench/data".into());
     }
+    options.overlays = overlay.is_some() && worst > 0;
     let mut cases = Vec::new();
     for folder in folders {
-        read_folder(&folder, false, algorithm, &mut cases)?;
+        read_folder(&folder, false, options, &mut cases)?;
     }
     let real = env::var_os("UNPLOT_REAL_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| "../getdata/dist/truth".into());
-    read_folder(&real, true, algorithm, &mut cases)?;
+    read_folder(&real, true, options, &mut cases)?;
     if let Some(path) = csv {
         write_csv(&path, &cases)
             .with_context(|| format!("Не удалось записать CSV {}", path.display()))?;
     }
     table(&cases);
-    Ok(())
+    report::worst(&cases, worst, overlay.as_deref())
 }
 
 fn main() -> ExitCode {

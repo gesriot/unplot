@@ -1,9 +1,13 @@
 mod baseline;
 mod color;
+mod direction;
 mod frame;
+mod guides;
 mod path;
 mod profile;
 mod raster;
+mod region;
+mod spines;
 mod trace;
 
 pub use baseline::trace_baseline;

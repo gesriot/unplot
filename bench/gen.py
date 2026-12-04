@@ -55,6 +55,24 @@ def signal(family, rng, span):
     return x, .06 + .88 * (y - y.min()) / np.ptp(y)
 
 
+def sparse_signal(family, rng, span, base):
+    # Separated event centers leave long stretches of the baseline visible.
+    count = int(rng.integers(0, 4))
+    x, y = [0.], [base]
+    for k in range(count):
+        center = (k + rng.uniform(.25, .75)) / count
+        half = min(rng.uniform(1, 9) / span, .1 / count)
+        level = rng.uniform(.04, .38) if base > .5 else rng.uniform(.62, .96)
+        left, right = center - half, center + half
+        if family == "step":
+            x.extend([left, left, right, right])
+            y.extend([base, level, level, base])
+        else:
+            x.extend([left, center, right])
+            y.extend([base, level, base])
+    return np.array([*x, 1.]), np.array([*y, base])
+
+
 def area_resize(image, size):
     # Integrate piecewise-constant source pixels between destination cell edges.
     values = np.asarray(image).astype(float)
@@ -99,7 +117,9 @@ def distort(image, kind, rng, tags):
 
 
 def generate(out, seed, index):
-    rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
+    sequence = np.random.SeedSequence([seed, index])
+    rng = np.random.default_rng(sequence)
+    grid_seed, sparse_seed, neutral_seed = sequence.spawn(3)
     family = FAMILIES[(index - 1) % len(FAMILIES)]
     width = int(rng.integers(500, 1801))
     height = round(width * rng.uniform(.45, .8))
@@ -129,18 +149,40 @@ def generate(out, seed, index):
         ax.set_ylim(-1.2, 5.4)
     span = ax.bbox.width * .98
     x, y = signal(family, rng, span)
-    x = x0 + (.01 + .98 * x) * dx
     low, high = ax.get_ylim()
+    sparse_rng = np.random.default_rng(sparse_seed)
+    if family in ("step", "spiky") and sparse_rng.random() < .25:
+        tags.append("sparse")
+        base = sparse_rng.uniform(.15, .8)
+        if sparse_rng.random() < .7:
+            ticks = [v for v in ax.get_yticks() if low < v < high]
+            if ticks:
+                value = 0. if 0. in ticks else sparse_rng.choice(ticks)
+                base = (math.log(value / low) / math.log(high / low) if log_y
+                        else (value - low) / (high - low))
+        x, y = sparse_signal(family, sparse_rng, span, base)
+    x = x0 + (.01 + .98 * x) * dx
     y = low * (high / low) ** y if log_y else low + y * (high - low)
     rgb = np.rint(np.array(COLORS[rng.integers(len(COLORS))]) * 255).astype(int)
+    neutral_rng = np.random.default_rng(neutral_seed)
+    if neutral_rng.random() < .15:
+        rgb = np.array([(127, 127, 127), (100, 100, 120), (153, 153, 153)][neutral_rng.integers(3)])
+        tags.append("neutral")
     line_width = rng.uniform(.5, 3)
     aa = rng.random() >= .2
     if not aa:
         tags.append("aa-off")
     grid = rng.choice(["none", "solid", "dotted"])
     if grid != "none":
+        grid_rng = np.random.default_rng(grid_seed)
+        colors = [("#d8d8d8", None), ("#b0b0b0", "gray"), ("#808080", "dark"), ("#c6dbef", "tint")]
+        color, shade = colors[grid_rng.integers(len(colors))]
+        if shade == "dark" and grid_rng.random() < .65:
+            grid = "dotted"
         tags.append("grid-" + grid)
-        ax.grid(color="#d8d8d8", linewidth=.7 * 72 / dpi, linestyle=grid)
+        if shade:
+            tags.append("grid-" + shade)
+        ax.grid(color=color, linewidth=grid_rng.uniform(.5, 1.2) * 72 / dpi, linestyle=grid)
     ax.set_axisbelow(True)
     ax.plot(x, y, color=rgb / 255, linewidth=line_width * 72 / dpi, snap=False,
             antialiased=aa, solid_capstyle="butt", solid_joinstyle="round", label="Измерение")
@@ -175,7 +217,7 @@ def generate(out, seed, index):
 
     xt = [float(t) for t in ax.get_xticks() if x0 <= t <= x0 + dx]
     yt = [float(t) for t in ax.get_yticks() if low <= t <= high]
-    # 1 px inside the frame line centers: no pixel touched by the 1 px frame is in the area.
+    # Inset from the spine centers. Blur or resampling can still bring ink inside.
     l, b, r, t = ax.bbox.extents + [1, 1, -1, -1]
     name = f"{index:04d}"
     suffix = ".jpg" if kind == "jpeg" else ".png"

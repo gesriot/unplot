@@ -1,0 +1,150 @@
+use std::{collections::BTreeSet, fs, path::Path};
+
+use anyhow::{Context, Result};
+use image::Rgb;
+use unplot::RgbImage;
+
+use super::{
+    Case,
+    truth::{Point, Truth},
+};
+
+fn line(image: &mut RgbImage, a: Point, b: Point, color: [u8; 3]) {
+    let [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+    // The search quadrilateral may extend outside the raster.
+    let (mut first, mut last) = (0.0_f64, 1.0_f64);
+    for (origin, delta, limit) in [(a[0], dx, image.width()), (a[1], dy, image.height())] {
+        if delta == 0. {
+            if origin < 0. || origin >= f64::from(limit) {
+                return;
+            }
+        } else {
+            let lo = -origin / delta;
+            let hi = (f64::from(limit) - origin) / delta;
+            first = first.max(lo.min(hi));
+            last = last.min(lo.max(hi));
+        }
+    }
+    if first > last {
+        return;
+    }
+    let steps = ((last - first) * dx.abs().max(dy.abs())).ceil().max(1.) as usize;
+    for i in 0..=steps {
+        let t = first + (last - first) * i as f64 / steps as f64;
+        pixel(
+            image,
+            (a[0] + t * dx).floor() as i64,
+            (a[1] + t * dy).floor() as i64,
+            color,
+        );
+    }
+}
+
+fn pixel(image: &mut RgbImage, x: i64, y: i64, color: [u8; 3]) {
+    if x >= 0 && y >= 0 && x < i64::from(image.width()) && y < i64::from(image.height()) {
+        image.put_pixel(x as u32, y as u32, Rgb(color));
+    }
+}
+
+fn overlay(case: &Case, out: &Path) -> Result<()> {
+    let truth = Truth::read(&case.path)?;
+    let mut image = unplot::load(&case.path.with_file_name(&truth.image))?;
+    for i in 0..4 {
+        line(
+            &mut image,
+            case.area[i],
+            case.area[(i + 1) % 4],
+            [0, 150, 255],
+        );
+    }
+    for (parts, color) in [
+        (&truth.curve, [0, 190, 0]),
+        (&case.overlay_parts, [220, 0, 200]),
+    ] {
+        for part in parts {
+            for pair in part.windows(2) {
+                line(&mut image, pair[0], pair[1], color);
+            }
+            if let [point] = part.as_slice() {
+                line(&mut image, *point, *point, color);
+            }
+        }
+    }
+    // A contrasting pixel beside each vertex leaves the stroke itself visible.
+    for &[x, y] in case.overlay_parts.iter().flatten() {
+        pixel(
+            &mut image,
+            x.floor() as i64,
+            y.floor() as i64 - 1,
+            [255, 110, 230],
+        );
+    }
+    image
+        .save(out)
+        .with_context(|| format!("Не удалось записать наложение {}", out.display()))
+}
+
+pub(super) fn worst(cases: &[Case], n: usize, folder: Option<&Path>) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let mut chosen = BTreeSet::new();
+    for by_false in [false, true] {
+        let mut rows = Vec::new();
+        for (i, case) in cases.iter().enumerate().filter(|(_, c)| !c.real) {
+            let m = &case.metrics;
+            let completeness = 100. * m.covered as f64 / m.samples as f64;
+            let false_share = (m.found_samples > 0)
+                .then(|| 100. * m.false_samples as f64 / m.found_samples as f64);
+            if by_false && false_share.is_none() {
+                continue;
+            }
+            let order = if by_false {
+                -false_share.unwrap_or_default()
+            } else {
+                completeness
+            };
+            rows.push((order, i, completeness, false_share));
+        }
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        println!(
+            "\n{}",
+            if by_false {
+                "Наибольшая доля ложной длины"
+            } else {
+                "Наименьшая полнота"
+            }
+        );
+        println!("| Эталон | Семейство | Теги | Толщина, px | Цвет RGB | Полнота, % | Ложные, % |");
+        println!("|---|---|---|---:|---|---:|---:|");
+        for (_, i, completeness, false_share) in rows.into_iter().take(n) {
+            let case = &cases[i];
+            let share = false_share.map_or_else(|| "–".into(), |v| format!("{v:.3}"));
+            println!(
+                "| {} | {} | {} | {:.3} | {:?} | {:.3} | {} |",
+                case.path.display(),
+                case.family,
+                case.tags.join(", "),
+                case.width,
+                case.color,
+                completeness,
+                share
+            );
+            chosen.insert(i);
+        }
+    }
+    if let Some(dir) = folder {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Не удалось создать папку {}", dir.display()))?;
+        for i in chosen {
+            let case = &cases[i];
+            let stem = case
+                .path
+                .file_stem()
+                .context("Нет имени эталона")?
+                .to_string_lossy();
+            overlay(case, &dir.join(format!("overlay-{}-{stem}.png", i + 1)))?;
+        }
+    }
+    Ok(())
+}

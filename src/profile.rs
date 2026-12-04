@@ -8,6 +8,7 @@ pub(crate) struct Run {
     pub(crate) lo: f64,
     pub(crate) hi: f64,
     pub(crate) mass: f64,
+    pub(crate) peak: f32,
     pub(crate) center: f64,
 }
 
@@ -56,6 +57,7 @@ pub(crate) fn runs(samples: impl Iterator<Item = (i64, f32)>, params: &TracePara
                     lo: first as f64 + edge_offset(weights.iter().copied()),
                     hi: last - edge_offset(weights.iter().rev().copied()),
                     mass,
+                    peak,
                     center: moment / mass,
                 });
             }

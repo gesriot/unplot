@@ -10,6 +10,8 @@ pub enum ChartError {
     Settings(&'static str),
     #[error("В шрифте отсутствует символ «{0}»")]
     Glyph(char),
+    #[error("{source}")]
+    RangeBound { index: usize, source: unplot::Error },
     #[error(transparent)]
     Value(#[from] unplot::Error),
     #[error("Не удалось записать PNG")]
@@ -51,6 +53,7 @@ pub struct Chart {
     pub decimal_comma: bool,
     pub time_x: TimeMode,
     pub y_multiplier: bool,
+    pub multiplier_in_label: bool,
     pub grid: bool,
     pub frame: bool,
     pub line_pt: f32,
@@ -75,6 +78,7 @@ impl Default for Chart {
             decimal_comma: true,
             time_x: TimeMode::Clock,
             y_multiplier: true,
+            multiplier_in_label: false,
             grid: false,
             frame: false,
             line_pt: 0.8,

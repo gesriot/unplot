@@ -205,3 +205,28 @@ pub fn render_png(table: &Table, chart: &Chart) -> Result<Vec<u8>, ChartError> {
     }
     Ok(data)
 }
+
+/// Replace the destination only after the complete image has been written.
+pub fn save_png(
+    output: &std::path::Path,
+    input: Option<&std::path::Path>,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::{io::Write, path::Path};
+    if let Some(input) = input
+        && output.exists()
+        && input.canonicalize()? == output.canonicalize()?
+    {
+        return Err(std::io::Error::other(
+            "Файл PNG совпадает с исходной таблицей",
+        ));
+    }
+    let dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(output)?;
+    Ok(())
+}

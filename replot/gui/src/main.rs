@@ -1,23 +1,45 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod clipboard;
+mod preview;
+
 use anyhow::{Context, Result};
-use replot::{Chart, Table, read_table, render_png};
-use serde_json::json;
-use std::{borrow::Cow, cell::RefCell, fs, path::PathBuf, process::ExitCode, rc::Rc};
+use preview::{Edit, Job, Preview};
+use replot::{Chart, ChartError, Table, read_table, save_png};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    rc::Rc,
+    sync::{Arc, mpsc},
+    thread,
+};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
+    window::{Window, WindowBuilder},
 };
 use wry::{DragDropEvent, WebViewBuilder};
 
-enum Action {
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum Command {
+    Ready,
     Open,
+    Paste { text: Option<String> },
+    Edit(Box<Edit>),
+    Export { url: String, copy: bool },
+}
+enum Action {
+    Command(Command),
     Drop(PathBuf),
-    Paste,
     Hover(bool),
-    Resize(u32, u32, f32),
+    Rendered(u64, u64, Box<Result<Preview, (String, ChartError)>>),
 }
 
 #[cfg(target_os = "macos")]
@@ -48,38 +70,175 @@ fn app_menu() -> Result<muda::Menu> {
     Ok(menu)
 }
 
-fn open_file(path: PathBuf) -> Result<(String, Table)> {
-    let text = fs::read_to_string(&path).with_context(|| {
+fn open_file(path: &Path) -> Result<Table> {
+    let text = fs::read_to_string(path).with_context(|| {
         format!(
             "Не удалось прочитать таблицу UTF-8 из файла {}",
             path.display()
         )
     })?;
-    let name = path
-        .file_name()
-        .context("У файла нет имени")?
-        .to_string_lossy();
-    Ok((name.into_owned(), read_table(&text)?))
+    Ok(read_table(&text)?)
 }
 
-fn paste() -> Result<(String, Table)> {
-    let text = arboard::Clipboard::new()
-        .context("Не удалось открыть буфер обмена")?
-        .get_text()
-        .context("Не удалось прочитать текст из буфера обмена")?;
-    Ok(("Таблица из буфера".into(), read_table(&text)?))
+fn save(window: &Window, source: Option<&Path>, preview: &Preview) -> Result<Option<Value>> {
+    let name = source
+        .and_then(Path::file_stem)
+        .map(|s| s.to_string_lossy())
+        .unwrap_or("График".into());
+    let mut dialog = rfd::FileDialog::new()
+        .set_parent(window)
+        .set_title("Сохранить PNG")
+        .set_file_name(format!("{name}.png"))
+        .add_filter("Изображение PNG", &["png"]);
+    if let Some(dir) = source.and_then(Path::parent) {
+        dialog = dialog.set_directory(dir);
+    }
+    let Some(path) = dialog.save_file() else {
+        return Ok(None);
+    };
+    save_png(&path, source, &preview.bytes)
+        .with_context(|| format!("Не удалось сохранить {}", path.display()))?;
+    Ok(Some(
+        json!({"status":format!("График сохранён: {}", path.display())}),
+    ))
+}
+
+struct Editor {
+    table: Option<Arc<Table>>,
+    source: Option<PathBuf>,
+    document: u64,
+    revision: u64,
+    png: Rc<RefCell<Option<Preview>>>,
+    sender: mpsc::Sender<Job>,
+}
+
+impl Editor {
+    fn handle(&mut self, action: Action, window: &Window) -> Result<Option<Value>> {
+        let (path, new_table) = match action {
+            Action::Command(Command::Ready) => {
+                return Ok(Some(json!({"presets":{
+                    "report": Chart::default(), "small": Chart::small_report(), "slide": Chart::slide()
+                }})));
+            }
+            Action::Command(Command::Open) => {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_parent(window)
+                    .set_title("Открыть таблицу")
+                    .add_filter("Таблицы", &["csv", "tsv", "txt"])
+                    .pick_file()
+                else {
+                    return Ok(None);
+                };
+                let t = open_file(&path)?;
+                (Some(path), t)
+            }
+            Action::Drop(path) => {
+                let t = open_file(&path)?;
+                (Some(path), t)
+            }
+            Action::Command(Command::Paste { text }) => {
+                let text = match text {
+                    Some(text) => text,
+                    None => arboard::Clipboard::new()
+                        .context("Не удалось открыть буфер обмена")?
+                        .get_text()
+                        .context("В буфере обмена нет текста таблицы")?,
+                };
+                (None, read_table(&text)?)
+            }
+            Action::Hover(on) => return Ok(Some(json!({"hover":on}))),
+            Action::Command(Command::Edit(edit)) => {
+                if edit.document == self.document
+                    && edit.revision > self.revision
+                    && let Some(t) = &self.table
+                {
+                    self.revision = edit.revision;
+                    self.sender
+                        .send(Job {
+                            table: Arc::clone(t),
+                            edit: *edit,
+                        })
+                        .ok()
+                        .context("Очередь отрисовки закрыта")?;
+                }
+                return Ok(None);
+            }
+            Action::Rendered(doc, rev, result) => {
+                if (doc, rev) != (self.document, self.revision) {
+                    return Ok(None);
+                }
+                let message = match *result {
+                    Ok(p) => {
+                        let msg = json!({"document":doc,"revision":rev,"plot":p.url,"width":p.chart.width,"height":p.chart.height,"dpi":p.chart.dpi});
+                        self.png.replace(Some(p));
+                        msg
+                    }
+                    Err((field, e)) => {
+                        json!({"document":doc,"revision":rev,"field":field,"error":e.to_string()})
+                    }
+                };
+                return Ok(Some(message));
+            }
+            Action::Command(Command::Export { url, copy }) => {
+                let image = self.png.borrow();
+                let p = image
+                    .as_ref()
+                    .filter(|p| p.url == url)
+                    .context("Дождитесь обновления графика")?;
+                if !copy {
+                    return save(window, self.source.as_deref(), p);
+                }
+                clipboard::copy(window, p)?;
+                return Ok(Some(json!({"status":"Картинка скопирована"})));
+            }
+        };
+        let name = path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy())
+            .unwrap_or("Таблица из буфера".into());
+        let rows = new_table.info()?;
+        self.document += 1;
+        self.revision = 0;
+        let msg = json!({"opened":self.document,"name":name,"rows":rows,
+                "temporal":new_table.x_format != unplot::ValueFormat::Number});
+        window.set_title(&name);
+        self.png.replace(None);
+        self.table = Some(Arc::new(new_table));
+        self.source = path;
+        Ok(Some(msg))
+    }
 }
 
 fn run() -> Result<()> {
     let events = EventLoopBuilder::<Action>::with_user_event().build();
     let ipc = events.create_proxy();
     let drag = events.create_proxy();
+    let finished = events.create_proxy();
+    let (sender, jobs) = mpsc::channel::<Job>();
+    thread::Builder::new()
+        .name("replot-render".into())
+        .spawn(move || {
+            while let Ok(mut job) = jobs.recv() {
+                if let Some(newer) = jobs.try_iter().last() {
+                    job = newer;
+                }
+                let (doc, rev) = (job.edit.document, job.edit.revision);
+                if finished
+                    .send_event(Action::Rendered(doc, rev, Box::new(job.render())))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .context("Не удалось запустить отрисовку")?;
     #[cfg(target_os = "macos")]
     let _menu = app_menu().context("Не удалось создать меню")?;
     let window = WindowBuilder::new()
         .with_title("Replot")
-        .with_inner_size(LogicalSize::new(1000, 620))
-        .with_min_inner_size(LogicalSize::new(700, 440))
+        .with_inner_size(LogicalSize::new(1120, 720))
+        .with_min_inner_size(LogicalSize::new(760, 480))
         .build(&events)
         .context("Не удалось создать окно")?;
     #[cfg(windows)]
@@ -96,7 +255,7 @@ fn run() -> Result<()> {
     let html = include_str!("ui.html")
         .replace("/* STYLE */", include_str!("ui.css"))
         .replace("/* SCRIPT */", include_str!("ui.js"));
-    let png = Rc::new(RefCell::new(Vec::new()));
+    let png = Rc::new(RefCell::new(None::<Preview>));
     let served = Rc::clone(&png);
     let webview = builder
         .with_custom_protocol("replot".into(), move |_, req| {
@@ -106,8 +265,10 @@ fn run() -> Result<()> {
                     "text/html; charset=utf-8",
                     html.as_bytes().to_vec().into(),
                 ),
-                "/plot.png" => (200, "image/png", served.borrow().clone().into()),
-                _ => (404, "text/plain", (&[][..]).into()),
+                path => match served.borrow().as_ref() {
+                    Some(p) if p.url == path => (200, "image/png", p.bytes.clone().into()),
+                    _ => (404, "text/plain", (&[][..]).into()),
+                },
             };
             wry::http::Response::builder()
                 .status(status)
@@ -118,18 +279,11 @@ fn run() -> Result<()> {
         })
         .with_url("replot://localhost/")
         .with_initialization_script(format!("window.isMac = {}", cfg!(target_os = "macos")))
-        .with_ipc_handler(move |request| {
-            let action = match request.body().as_str() {
-                "open" => Action::Open,
-                "paste" => Action::Paste,
-                message => {
-                    let Ok((w, h, dpr)) = serde_json::from_str::<(u32, u32, f32)>(message) else {
-                        return;
-                    };
-                    Action::Resize(w, h, dpr)
-                }
-            };
-            let _ = ipc.send_event(action);
+        .with_ipc_handler(move |request| match serde_json::from_str(request.body()) {
+            Ok(command) => {
+                let _ = ipc.send_event(Action::Command(command));
+            }
+            Err(e) => eprintln!("Ошибка команды окна: {e}"),
         })
         .with_drag_drop_handler(move |event| {
             match event {
@@ -151,17 +305,17 @@ fn run() -> Result<()> {
         })
         .build(&window)
         .context("Не удалось открыть окно просмотра")?;
-    let mut table: Option<Table> = None;
-    let mut revision = 0_u64;
-    let mut chart = Chart {
-        width: 640,
-        height: 480,
-        dpi: 96.,
-        ..Chart::default()
+    let mut editor = Editor {
+        table: None,
+        source: None,
+        document: 0,
+        revision: 0,
+        png,
+        sender,
     };
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
-        let loaded = match event {
+        let action = match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -169,58 +323,17 @@ fn run() -> Result<()> {
                 *flow = ControlFlow::Exit;
                 return;
             }
-            Event::UserEvent(Action::Open) => {
-                let Some(path) = rfd::FileDialog::new()
-                    .set_parent(&window)
-                    .set_title("Открыть таблицу")
-                    .add_filter("Таблицы", &["csv", "tsv", "txt"])
-                    .pick_file()
-                else {
-                    return;
-                };
-                Some(open_file(path))
-            }
-            Event::UserEvent(Action::Drop(path)) => Some(open_file(path)),
-            Event::UserEvent(Action::Paste) => Some(paste()),
-            Event::UserEvent(Action::Hover(on)) => {
-                if let Err(e) = webview.evaluate_script(&format!("receive({{hover:{on}}})")) {
-                    eprintln!("Не удалось обновить окно: {e}");
-                }
-                return;
-            }
-            Event::UserEvent(Action::Resize(w, h, dpr)) => {
-                (chart.width, chart.height, chart.dpi) = (w, h, 96. * dpr);
-                if table.is_none() {
-                    return;
-                }
-                None
-            }
+            Event::UserEvent(action) => action,
             _ => return,
         };
-        let result = (|| -> Result<_> {
-            let document = loaded.transpose()?;
-            let current = document
-                .as_ref()
-                .map(|(_, t)| t)
-                .or(table.as_ref())
-                .context("Таблица не открыта")?;
-            let bytes = render_png(current, &chart)?;
-            revision += 1;
-            let mut message = json!({"plot": format!("/plot.png?v={revision}")});
-            if let Some((name, new_table)) = document {
-                message["rows"] = json!(new_table.info()?);
-                message["name"] = json!(name);
-                table = Some(new_table);
-            }
-            png.replace(bytes);
-            Ok(message)
-        })();
-        let message = result.unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
-        if let Some(name) = message["name"].as_str() {
-            window.set_title(name);
-        }
-        if let Err(error) = webview.evaluate_script(&format!("receive({message})")) {
-            eprintln!("Не удалось обновить окно: {error}");
+        let result = editor.handle(action, &window);
+        let message = match result {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => json!({"error":format!("{e:#}")}),
+        };
+        if let Err(e) = webview.evaluate_script(&format!("receive({message})")) {
+            eprintln!("Не удалось обновить окно: {e}");
         }
     })
 }

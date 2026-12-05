@@ -13,21 +13,55 @@
       <button id="open">Открыть…</button>
       <button id="paste">Вставить</button>
     </div>
+    <div class="actions history">
+      <button id="undo" aria-label="Отменить" disabled>↶</button>
+      <button id="redo" aria-label="Повторить" disabled>↷</button>
+    </div>
+    <div class="actions export">
+      <button id="copy" disabled>Копировать картинку</button>
+      <button id="save" disabled>Сохранить PNG…</button>
+    </div>
   </header>
   <main>
-    <section id="stage">
+    <section id="stage" aria-label="Просмотр">
       <img id="plot" alt="График по таблице" hidden>
-      <div id="prompt">
-        <h2>Откройте таблицу Unplot</h2>
-        <p>Перетащите файл сюда или вставьте таблицу из буфера обмена.</p>
-      </div>
-      <p id="error" role="alert" hidden></p>
+      <div id="prompt"><h2>Откройте таблицу Unplot</h2>
+        <p>Перетащите файл сюда или вставьте таблицу из буфера обмена.</p></div>
     </section>
+    <footer><span id="dimensions"></span><span id="status" role="status"></span></footer>
   </main>
-  <aside>
-    <h2>Данные</h2>
-    <p id="source">Таблица не открыта</p>
-    <dl id="summary"></dl>
+  <aside aria-label="Настройки графика">
+    <p id="error" role="alert" hidden></p>
+    <details id="data"><summary>Данные</summary>
+      <p id="source">Таблица не открыта</p><dl id="summary"></dl>
+    </details>
+    <fieldset id="editor" disabled>
+      <details open><summary>Подписи</summary><div class="fields">
+        <label>Заголовок<input id="title" type="text"></label>
+        <label>Подпись X<input id="x_label" type="text"></label>
+        <label>Подпись Y<input id="y_label" type="text"></label>
+      </div></details>
+      <details><summary>Оси</summary><div class="fields">
+        <div id="ranges"></div>
+        <label>Время по X<select id="time_x"><option value="clock">Как в таблице</option><option value="seconds">Секунды от начала</option><option value="minutes">Минуты от начала</option></select></label>
+        <label>Множитель Y<select id="multiplier"><option value="off">Выключен</option><option value="end">У конца оси</option><option value="label">В подписи оси</option></select></label>
+      </div></details>
+      <details><summary>Вид</summary><div class="fields">
+        <label>Шрифт<select id="font"><option value="sans">Без засечек</option><option value="serif">С засечками</option></select></label>
+        <div class="pair"><label>Шрифт, пт<input id="font_pt" type="text" inputmode="decimal"></label>
+          <label>Линия, пт<input id="line_pt" type="text" inputmode="decimal"></label></div>
+        <label>Цвет линии<select id="palette"><option value="#212d37">Графитовый</option><option value="#000000">Чёрный</option><option value="#163b68">Тёмно-синий</option><option value="#2166bd">Синий</option><option value="#b52d32">Красный</option><option value="#28764e">Зелёный</option><option value="custom">Свой</option></select></label>
+        <label id="custom-color">Свой цвет<input id="color" type="color"></label>
+        <label class="check"><input id="grid" type="checkbox">Сетка</label>
+        <label class="check"><input id="frame" type="checkbox">Рамка со всех сторон</label>
+        <label class="check"><input id="decimal_comma" type="checkbox">Десятичная запятая</label>
+      </div></details>
+      <details><summary>Размер</summary><div class="fields">
+        <label>Заготовка<select id="preset"><option value="report">Отчёт 16 × 10 см, 300 dpi</option><option value="small">Отчёт 8 × 6 см, 300 dpi</option><option value="slide">Слайд 1920 × 1080</option><option value="custom">Свой</option></select></label>
+        <div id="custom-size"><div class="pair"><label>Ширина, пкс<input id="width" type="text" inputmode="numeric"></label><label>Высота, пкс<input id="height" type="text" inputmode="numeric"></label></div>
+          <label>Разрешение, dpi<input id="dpi" type="text" inputmode="decimal"></label></div>
+      </div></details>
+    </fieldset>
   </aside>
   <script>/* SCRIPT */</script>
 </body>

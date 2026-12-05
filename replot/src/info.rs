@@ -39,6 +39,9 @@ impl Table {
                     if self.decimal == Some(',') {
                         text = text.replace('.', ",");
                     }
+                    if format == ValueFormat::DateTime {
+                        text = crate::range::russian_date(&text);
+                    }
                     if format == ValueFormat::Time {
                         let day = (value / 86_400.).floor();
                         if day != 0. {

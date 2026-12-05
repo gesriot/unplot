@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
-use replot::{Chart, Family, TimeMode, read_table, render_png};
+use replot::{Chart, Family, TimeMode, parse_range, read_table, render_png, save_png};
 use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -19,48 +19,10 @@ const USAGE: &str = "Использование: replot ТАБЛИЦА --info и
   --x-range МИН МАКС --y-range МИН МАКС   Границы в единицах подписей
   --log-x --log-y                   Логарифмические оси
   --time clock|seconds|minutes      Время по таблице или от начала
-  --multiplier auto|off             Множитель числовой оси Y
+  --multiplier auto|label|off             Множитель числовой оси Y
   --decimal comma|dot               Знак дробной части
   --grid --frame                    Сетка и полная рамка
   --line-width ПТ --color #RRGGBB   Толщина и цвет линии";
-
-fn range(pair: [String; 2], format: ValueFormat, data: [f64; 2]) -> Result<[f64; 2]> {
-    let (f, a) = ValueFormat::parse(&pair[0])?;
-    let (g, mut b) = ValueFormat::parse(&pair[1])?;
-    ensure!(
-        f == g && (f == format || f == ValueFormat::Number),
-        "Формат границ отличается от формата оси"
-    );
-    if f == ValueFormat::Time {
-        const DAY: f64 = 86400.;
-        if b < a {
-            b += DAY;
-        }
-        // A clock reading has no date. Select its occurrence nearest the data.
-        if b < data[0] || a > data[1] {
-            let days = ((data[0].midpoint(data[1]) - a.midpoint(b)) / DAY).round();
-            return Ok([a + days * DAY, b + days * DAY]);
-        }
-    }
-    Ok([a, b])
-}
-
-fn save(output: &Path, input: &Path, bytes: &[u8]) -> Result<()> {
-    if input != Path::new("-") && output.exists() {
-        ensure!(
-            output.canonicalize()? != input.canonicalize()?,
-            "Файл PNG совпадает с исходной таблицей"
-        );
-    }
-    let dir = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.persist(output)?;
-    Ok(())
-}
 
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
@@ -157,9 +119,10 @@ fn run() -> Result<()> {
                 }
             }
             Some("--multiplier") => {
-                chart.y_multiplier = match string()?.as_str() {
-                    "auto" => true,
-                    "off" => false,
+                (chart.y_multiplier, chart.multiplier_in_label) = match string()?.as_str() {
+                    "auto" => (true, false),
+                    "label" => (true, true),
+                    "off" => (false, false),
                     _ => bail!("Неизвестный режим множителя"),
                 }
             }
@@ -223,13 +186,17 @@ fn run() -> Result<()> {
             ValueFormat::Number
         };
         chart.x_range = x_range
-            .map(|v| range(v, xf, table.bounds()[0]))
+            .map(|v| parse_range([&v[0], &v[1]], xf, table.bounds()[0]))
             .transpose()?;
         chart.y_range = y_range
-            .map(|v| range(v, table.y_format, table.bounds()[1]))
+            .map(|v| parse_range([&v[0], &v[1]], table.y_format, table.bounds()[1]))
             .transpose()?;
-        save(&output, &path, &render_png(&table, &chart)?)
-            .with_context(|| format!("Не удалось сохранить PNG {}", output.display()))?;
+        save_png(
+            &output,
+            (path != Path::new("-")).then_some(path.as_path()),
+            &render_png(&table, &chart)?,
+        )
+        .with_context(|| format!("Не удалось сохранить PNG {}", output.display()))?;
     }
     Ok(())
 }

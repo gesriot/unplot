@@ -72,7 +72,6 @@ pub(crate) fn layout(table: &Table, chart: &Chart) -> Result<Layout, ChartError>
     let bold = Face::new(chart.font, true, chart.font_pt * 1.15, chart.dpi);
     let title = bold.caption(&chart.title)?;
     let xlabel = face.caption(chart.x_label.as_deref().unwrap_or(time.label))?;
-    let ylabel = face.caption(&chart.y_label)?;
     let (width, height) = (chart.width as f32, chart.height as f32);
     let em = face.height();
     let pad = (em * 0.5).ceil();
@@ -90,7 +89,12 @@ pub(crate) fn layout(table: &Table, chart: &Chart) -> Result<Layout, ChartError>
         let y = ys.ticks(ny, chart.decimal_comma)?;
         let xc = captions(&face, &x)?;
         let yc = captions(&face, &y)?;
-        let mult = face.caption(&y.multiplier)?;
+        let (ylabel, mult) = if chart.multiplier_in_label && !y.multiplier.is_empty() {
+            let label = label_with_multiplier(&chart.y_label, &y.multiplier);
+            (face.caption(&label)?, face.caption("")?)
+        } else {
+            (face.caption(&chart.y_label)?, face.caption(&y.multiplier)?)
+        };
         let max_xw = xc.iter().map(|c| c.width).fold(0., f32::max);
         let max_xh = xc.iter().map(|c| c.height).fold(0., f32::max);
         let max_yw = yc.iter().map(|c| c.width).fold(0., f32::max);
@@ -175,11 +179,58 @@ pub(crate) fn layout(table: &Table, chart: &Chart) -> Result<Layout, ChartError>
     }
 }
 
+// Russian scientific style puts the power of ten before the unit: «Напряжение, 10⁻³ В».
+fn label_with_multiplier(label: &str, multiplier: &str) -> String {
+    let power = multiplier.trim_start_matches("× ");
+    match label.rsplit_once(", ") {
+        _ if label.is_empty() => format!("×{power}"),
+        Some((name, unit)) => format!("{name}, {power} {unit}"),
+        None => format!("{label}, {power}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{TimeMode, read_table, render_png};
     use anyhow::{Context, Result};
+
+    #[test]
+    fn multiplier_goes_before_the_unit() {
+        let m = "× 10⁻³";
+        assert_eq!(
+            label_with_multiplier("Напряжение, В", m),
+            "Напряжение, 10⁻³ В"
+        );
+        assert_eq!(label_with_multiplier("Ток, мА", m), "Ток, 10⁻³ мА");
+        assert_eq!(label_with_multiplier("Значение", m), "Значение, 10⁻³");
+        assert_eq!(label_with_multiplier("", m), "×10⁻³");
+    }
+
+    #[test]
+    fn multiplier_is_measured_in_the_rotated_axis_label() -> Result<()> {
+        let table = read_table("Значение X;Значение Y\n1;0,0008\n2;0,0016")?;
+        let chart = Chart {
+            y_label: "Значение".into(),
+            multiplier_in_label: true,
+            ..Chart::default()
+        };
+        let l = layout(&table, &chart)?;
+        let face = Face::new(chart.font, false, chart.font_pt, chart.dpi);
+        let expected = face.caption("Значение, 10⁻³")?;
+        let label = l
+            .labels
+            .iter()
+            .find(|label| label.rotated)
+            .context("Нет подписи Y")?;
+        assert_eq!(label.text.width, expected.width);
+        assert!(
+            !l.labels
+                .iter()
+                .any(|label| label.y < l.plot.top() && label.text.width > 0.)
+        );
+        Ok(())
+    }
 
     #[test]
     fn measured_labels_fit_narrow_and_wide_canvases() -> Result<()> {

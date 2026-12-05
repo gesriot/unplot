@@ -2545,11 +2545,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "clipboard-win",
+ "image",
  "muda",
+ "objc2-app-kit",
+ "objc2-foundation",
  "replot",
  "rfd",
+ "serde",
  "serde_json",
  "tao",
+ "unplot",
  "wry",
 ]
 

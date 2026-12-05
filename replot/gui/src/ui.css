@@ -15,25 +15,54 @@
 body {
   margin: 0; height: 100vh; background: var(--bg); color: var(--text);
   font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 320px;
+  display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 318px;
 }
-header, aside, #stage { background: var(--panel); }
-header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; border-bottom: 1px solid var(--line); }
-h1, h2, p, dl, dd { margin: 0; }
-h1, #prompt h2 { font-size: 21px; font-weight: 650; }
-.actions { display: flex; gap: 8px; }
-button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 7px 14px; cursor: pointer; }
-button:hover, button:focus-visible { border-color: var(--accent); }
-#open { background: var(--accent); color: var(--panel); font-weight: 600; }
-main { display: flex; padding: 20px; }
-#stage { position: relative; flex: 1; border-radius: 14px; box-shadow: var(--shadow); }
-#plot { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
-#stage.hover { outline: 2px solid var(--accent); background: var(--soft); }
-#prompt { height: 100%; display: grid; align-content: center; gap: 8px; text-align: center; padding: 24px; border: 2px dashed var(--line); border-radius: inherit; }
-#prompt p, dt { color: var(--muted); }
-#error { position: absolute; inset: 14px 14px auto; padding: 10px 14px; border: 1px solid var(--line); border-left: 3px solid var(--err); border-radius: 8px; background: var(--panel); overflow-wrap: anywhere; }
-aside { border-left: 1px solid var(--line); padding: 22px 18px; overflow: auto; }
-aside h2 { font-size: 17px; }
-#source { margin: 8px 0 16px; color: var(--muted); overflow-wrap: anywhere; }
-dl { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 10px 14px; }
+header { grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; padding: 13px 20px;
+  background: var(--panel); border-bottom: 1px solid var(--line); }
+h1, h2, p, dl, dd, fieldset { margin: 0; }
+h1, h2 { font-size: 21px; font-weight: 650; }
+.actions { display: flex; gap: 6px; }
+.history { padding-left: 15px; border-left: 1px solid var(--line); }
+.history button { font-size: 19px; padding: 0 9px; }
+.export { margin-left: auto; }
+button, select, input { font: inherit; color: var(--text); }
+button, select, input:not([type="checkbox"]) { border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+button { padding: 6px 12px; cursor: pointer; }
+button:hover:enabled, select:hover:enabled, input:hover:enabled { border-color: var(--accent); }
+button:disabled, fieldset:disabled { opacity: .48; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#save { background: var(--accent); color: var(--panel); border-color: var(--accent); font-weight: 600; }
+main { min-width: 0; display: grid; grid-template-rows: minmax(0,1fr) auto; padding: 22px 22px 12px; gap: 12px; }
+#stage { min-height: 0; display: grid; place-items: center; position: relative; }
+#stage.hover { outline: 2px dashed var(--accent); background: var(--soft); border-radius: 10px; }
+#plot { position: absolute; width: 100%; height: 100%; object-fit: contain; filter: drop-shadow(0 2px 6px #0002); }
+#prompt { text-align: center; padding: 24px; }
+#prompt p { margin-top: 6px; }
+#prompt p, footer, dt, #source { color: var(--muted); }
+footer { min-height: 19px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; }
+#status { overflow-wrap: anywhere; color: var(--accent); }
+aside { overflow: auto; padding: 12px; border-left: 1px solid var(--line); }
+fieldset { border: 0; padding: 0; min-width: 0; }
+details { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; box-shadow: var(--shadow); }
+summary { cursor: pointer; padding: 11px 14px; font-size: 15px; font-weight: 600; }
+summary::marker { color: var(--muted); font-size: 11px; }
+.fields { display: grid; gap: 11px; padding: 0 14px 15px; }
+label { display: grid; gap: 4px; font-size: 13px; }
+select, input:not([type="checkbox"]) { width: 100%; min-width: 0; padding: 5px 8px; height: 32px; }
+input[type="color"] { padding: 3px; }
+.check .field-error { flex-basis: 100%; }
+.check { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.axis { display: grid; gap: 8px; margin-bottom: 11px; padding-bottom: 11px; border-bottom: 1px solid var(--line); }
+.axis:last-child { margin-bottom: 0; }
+.axis-title { display: flex; align-items: center; justify-content: space-between; }
+#custom-size { display: grid; gap: 10px; }
+#source { padding: 0 14px 8px; overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; padding: 0 14px 14px; font-size: 12px; }
 dd { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#error, .field-error { color: var(--err); overflow-wrap: anywhere; font-size: 12px; }
+#error { padding: 10px; background: var(--panel); margin-bottom: 8px; border-left: 3px solid var(--err); }
+[aria-invalid="true"] { border-color: var(--err) !important; }
+@media (max-width: 840px) { header { gap: 8px; padding: 10px; } .history { padding-left: 7px; } main { padding: 12px; } }

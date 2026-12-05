@@ -105,7 +105,15 @@ fn cli_preserves_input_and_writes_physical_size() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(pixels(&std::fs::read(&output)?)?.1, [480, 300]);
+    let bytes = std::fs::read(&output)?;
+    assert_eq!(pixels(&bytes)?.1, [480, 300]);
+    let chart = Chart {
+        width: 480,
+        height: 300,
+        dpi: 96.,
+        ..Chart::small_report()
+    };
+    assert!(bytes == render_png(&read_table(text)?, &chart)?);
     assert!(
         !cli()
             .arg(&input)

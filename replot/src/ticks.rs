@@ -269,9 +269,9 @@ impl AxisSpec {
                 let label = if self.format == ValueFormat::Time && b - a >= 86400. && day != 0. {
                     format!("{clock}\n({day:+.0} сут.)").replace('-', "−")
                 } else if step >= 86400. && !date.is_empty() {
-                    date.into()
+                    crate::range::russian_date(date)
                 } else if !date.is_empty() && date != last_date {
-                    format!("{clock}\n{date}")
+                    format!("{clock}\n{}", crate::range::russian_date(date))
                 } else {
                     clock
                 };
@@ -346,11 +346,11 @@ mod tests {
         assert_eq!(long.items[1].label, "00:00\n(+1 сут.)");
         let t = ValueFormat::parse("2024-02-29 23:59:30")?.1;
         let dates = axis([t, t + 60.], ValueFormat::DateTime)?.ticks(4, true)?;
-        assert_eq!(dates.items[0].label, "23:59:30\n2024-02-29");
-        assert_eq!(dates.items[2].label, "00:00:00\n2024-03-01");
+        assert_eq!(dates.items[0].label, "23:59:30\n29.02.2024");
+        assert_eq!(dates.items[2].label, "00:00:00\n01.03.2024");
         assert_eq!(dates.items[3].label, "00:00:15");
         let days = axis([t, t + 4. * 86400.], ValueFormat::DateTime)?.ticks(4, true)?;
-        assert_eq!(days.items[0].label, "2024-03-01");
+        assert_eq!(days.items[0].label, "01.03.2024");
         Ok(())
     }
 

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Unplot</title>
   <link rel="stylesheet" href="ui.css">
+  <script defer src="help.js"></script>
   <script defer src="ui.js"></script>
   <script defer src="axes.js"></script>
   <script defer src="area.js"></script>
@@ -15,13 +16,14 @@
 </head>
 <body>
   <header>
-    <div class="brand"><h1>Unplot</h1><span>Оцифровка графиков</span></div>
+    <div class="brand"><img src="logo.png" alt="" width="36" height="36"><div><h1>Unplot</h1><span>Оцифровка графиков</span></div></div>
     <span id="filename"></span>
     <button data-command="open">Открыть…</button>
     <button data-command="paste">Вставить</button>
     <button id="copy-table" disabled>Копировать</button>
     <button id="save">Сохранить</button>
     <button id="save-as">Сохранить как…</button>
+    <button id="help-button" aria-haspopup="dialog">Справка</button>
   </header>
   <main>
     <div id="stage">
@@ -107,6 +109,22 @@
     <p class="hint">Масштаб – щипок, <span id="wheel-key"></span> + колесо или клавиши + и −.</p>
     <p class="hint">Сдвиг – прокрутка или перетаскивание с пробелом либо средней кнопкой мыши.</p>
   </aside>
+  <dialog id="help" aria-labelledby="help-title">
+    <div class="help-heading"><h2 id="help-title">Справка</h2><button id="close-help" autofocus>Закрыть</button></div>
+    <div class="help-body">
+      <h3>Как оцифровать график</h3>
+      <ol>
+        <li>Откройте картинку. Укажите O, Xmax и Ymax. Введите значения меток и подтвердите их клавишей Enter.</li>
+        <li>Проверьте область внутри рамки. Потяните ручку, чтобы включить линию целиком или отсечь легенду.</li>
+        <li>Проверьте цвет линии и выберите пресет. Если нужна другая кривая, укажите её пипеткой.</li>
+        <li>Проверьте результат и показатели. Скопируйте таблицу или сохраните CSV. Чтобы вернуться к настройкам, сохраните проект.</li>
+      </ol>
+      <h3>Сочетания клавиш</h3>
+      <div class="help-keys"><table id="file-keys"><caption>Файлы и правка</caption><tbody></tbody></table>
+        <table id="view-keys"><caption>График и инструменты</caption><tbody></tbody></table></div>
+    </div>
+    <p id="help-version"></p>
+  </dialog>
   <dialog id="unsaved" aria-labelledby="unsaved-title">
     <h2 id="unsaved-title">Сохранить изменения?</h2>
     <form method="dialog">

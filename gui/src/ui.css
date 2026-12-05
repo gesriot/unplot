@@ -119,3 +119,24 @@ canvas.brush:not(.pan):not(.dragging) { cursor: none; }
 .tune-row.modified .tune-heading > label { color: var(--accent-2); font-weight: 650; }
 .tune-inputs input[type="range"] { flex: 1; min-width: 0; }
 #reset-tuning { margin-top: 7px; }
+
+.brand { display: flex; align-items: center; gap: 9px; }
+#help { width: min(840px, 92vw); max-height: 88vh; padding: 0; }
+#help[open] { display: flex; flex-direction: column; }
+.help-heading, #help-version { padding: 12px 20px; }
+.help-heading { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line); }
+.help-body { overflow: auto; padding: 0 20px 16px; }
+.help-body h3 { margin: 14px 0 6px; font-size: 15px; }
+.help-body ol { margin: 0; padding-left: 22px; }
+.help-body li + li { margin-top: 3px; }
+.help-keys { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+.help-keys table { border-collapse: collapse; font-size: 12.5px; }
+.help-keys caption { text-align: left; color: var(--muted); font-weight: 600; }
+.help-keys td { padding: 4px 3px; border-bottom: 1px solid var(--line); }
+.help-keys td:first-child { font-weight: 600; white-space: nowrap; }
+#help-version { border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+@media (max-width: 1020px) {
+  header { padding: 10px 12px; gap: 6px; }
+  header button { padding: 6px 9px; white-space: nowrap; }
+  #filename { margin: 0 2px; }
+}

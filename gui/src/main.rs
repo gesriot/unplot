@@ -142,8 +142,18 @@ fn run() -> Result<()> {
     // The event loop never returns, so the menu stays alive with the application.
     #[cfg(target_os = "macos")]
     let _menu = app_menu(proxy.clone()).context("Не удалось создать меню")?;
+    let builder = WindowBuilder::new();
+    #[cfg(all(windows, target_env = "msvc"))]
+    let builder = {
+        use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+        let icon = tao::window::Icon::from_resource(1, None)
+            .context("Не удалось загрузить значок окна")?;
+        builder
+            .with_window_icon(Some(icon.clone()))
+            .with_taskbar_icon(Some(icon))
+    };
     let window = Rc::new(
-        WindowBuilder::new()
+        builder
             .with_title("Unplot")
             .with_inner_size(LogicalSize::new(1280, 800))
             .with_min_inner_size(LogicalSize::new(900, 600))
@@ -164,7 +174,10 @@ fn run() -> Result<()> {
             .join("Unplot/WebView2"),
     ));
     #[cfg(windows)]
-    let builder = WebViewBuilder::new_with_web_context(&mut context);
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        WebViewBuilder::new_with_web_context(&mut context).with_browser_accelerator_keys(false)
+    };
     #[cfg(not(windows))]
     let builder = WebViewBuilder::new();
     let presets = {
@@ -177,9 +190,10 @@ fn run() -> Result<()> {
         .map(preferences::Preferences::load)
         .unwrap_or_default();
     let init = format!(
-        "window.isMac = {}; window.presets = Object.fromEntries({}); window.defaultTolerance = {};
+        "window.isMac = {}; window.appVersion = {}; window.presets = Object.fromEntries({}); window.defaultTolerance = {};
          window.preferences = {}; window.decimalComma = {};",
         cfg!(target_os = "macos"),
+        serde_json::to_string(env!("CARGO_PKG_VERSION"))?,
         serde_json::to_string(&presets)?,
         unplot::DEFAULT_TOLERANCE,
         serde_json::to_string(&prefs)?,
@@ -192,6 +206,12 @@ fn run() -> Result<()> {
                 "/" => (
                     "text/html; charset=utf-8",
                     include_str!("ui.html").as_bytes().into(),
+                ),
+                "/logo.png" => (
+                    "image/png",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"))
+                        .as_slice()
+                        .into(),
                 ),
                 "/ui.css" => ("text/css", include_str!("ui.css").as_bytes().into()),
                 "/tuning.js" => (
@@ -217,6 +237,10 @@ fn run() -> Result<()> {
                 "/axes.js" => (
                     "text/javascript; charset=utf-8",
                     include_str!("axes.js").as_bytes().into(),
+                ),
+                "/help.js" => (
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("help.js").as_slice().into(),
                 ),
                 "/ui.js" => (
                     "text/javascript; charset=utf-8",

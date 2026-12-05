@@ -236,15 +236,18 @@ window.addEventListener("blur", () => {
 window.addEventListener("keyup", event => { if (event.code === "Space") setSpace(false); });
 window.addEventListener("keydown", event => {
   if (event.isComposing || busy || byId("unsaved").open) return;
-  if (event.key === "Escape" && picture) { event.preventDefault(); if (erasing) setErasing(false); else if (picking) setPicking(false); else escapeAxes(); return; }
-  const modifier = window.isMac ? event.metaKey : event.ctrlKey;
+  const modifier = window.isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  const plain = !event.ctrlKey && !event.metaKey && !event.altKey;
+  if (helpKey(event, modifier, plain)) return;
+  if (event.target.matches("select") && event.key === "Escape") return;
+  if (event.key === "Escape" && plain && picture && !event.target.matches('input[type="number"],input[type="range"]')) { event.preventDefault(); if (erasing) setErasing(false); else if (picking) setPicking(false); else escapeAxes(); return; }
   if (modifier && !event.altKey && event.code === "KeyS") {
     event.preventDefault();
     if (!event.repeat) startSave(event.shiftKey);
     return;
   }
   if (event.target.matches('input[type="text"],input[type="number"]') && !(modifier && event.code === "KeyO")) {
-    // A standalone macOS webview has no Edit menu to invoke the text undo manager.
+    // Text edits have their own undo manager.
     if (window.isMac && modifier && !event.altKey && event.code === "KeyZ") {
       event.preventDefault();
       document.execCommand(event.shiftKey ? "redo" : "undo");
@@ -259,7 +262,7 @@ window.addEventListener("keydown", event => {
     if (!event.repeat) requestTable(true);
     return;
   }
-  if (modifier && !event.altKey && (event.code === "KeyZ" || (!window.isMac && event.code === "KeyY"))) {
+  if (modifier && !event.altKey && (event.code === "KeyZ" || (!window.isMac && !event.shiftKey && event.code === "KeyY"))) {
     event.preventDefault();
     changeHistory(event.shiftKey || event.code === "KeyY" ? 1 : -1);
     return;
@@ -271,13 +274,13 @@ window.addEventListener("keydown", event => {
   }
   if (!picture || event.altKey || event.metaKey || event.ctrlKey) return;
   if (event.target.matches("select")) return;
-  if (["Digit1", "Digit2", "Digit3"].includes(event.code)) {
+  if (!event.shiftKey && ["Digit1", "Digit2", "Digit3"].includes(event.code)) {
     event.preventDefault(); selectView(["result","mask","missed"][Number(event.code.slice(-1))-1]); return;
   }
-  if (erasing && ["BracketLeft", "BracketRight"].includes(event.code)) {
+  if (erasing && !event.shiftKey && ["BracketLeft", "BracketRight"].includes(event.code)) {
     event.preventDefault(); resizeBrush(event.code === "BracketRight" ? 1 : -1); return;
   }
-  if (["KeyI", "KeyR", "KeyE"].includes(event.code)) {
+  if (!event.shiftKey && ["KeyI", "KeyR", "KeyE"].includes(event.code)) {
     event.preventDefault();
     if (!event.repeat) byId({KeyI:"pick", KeyR:"show-trace", KeyE:"eraser"}[event.code]).click();
     return;
@@ -287,7 +290,7 @@ window.addEventListener("keydown", event => {
     case "-": case "−": zoom(scale / Math.SQRT2); break;
     case "0": fit(); break;
     case " ":
-      if (event.target.closest("button, input")) return;
+      if (event.target.closest("button, input, summary")) return;
       setSpace(true); break;
     default: return;
   }

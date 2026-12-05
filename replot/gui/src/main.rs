@@ -1,8 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
-use std::{fs, path::PathBuf, process::ExitCode};
+use replot::{Chart, Table, read_table, render_png};
+use serde_json::json;
+use std::{borrow::Cow, cell::RefCell, fs, path::PathBuf, process::ExitCode, rc::Rc};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -16,6 +17,7 @@ enum Action {
     Drop(PathBuf),
     Paste,
     Hover(bool),
+    Resize(u32, u32, f32),
 }
 
 #[cfg(target_os = "macos")]
@@ -46,11 +48,7 @@ fn app_menu() -> Result<muda::Menu> {
     Ok(menu)
 }
 
-fn summary(name: &str, text: &str) -> Result<Value> {
-    Ok(json!({ "name": name, "rows": replot::read_table(text)?.info()? }))
-}
-
-fn open_file(path: PathBuf) -> Result<Value> {
+fn open_file(path: PathBuf) -> Result<(String, Table)> {
     let text = fs::read_to_string(&path).with_context(|| {
         format!(
             "Не удалось прочитать таблицу UTF-8 из файла {}",
@@ -61,15 +59,15 @@ fn open_file(path: PathBuf) -> Result<Value> {
         .file_name()
         .context("У файла нет имени")?
         .to_string_lossy();
-    summary(&name, &text)
+    Ok((name.into_owned(), read_table(&text)?))
 }
 
-fn paste() -> Result<Value> {
+fn paste() -> Result<(String, Table)> {
     let text = arboard::Clipboard::new()
         .context("Не удалось открыть буфер обмена")?
         .get_text()
         .context("Не удалось прочитать текст из буфера обмена")?;
-    summary("Таблица из буфера", &text)
+    Ok(("Таблица из буфера".into(), read_table(&text)?))
 }
 
 fn run() -> Result<()> {
@@ -98,14 +96,38 @@ fn run() -> Result<()> {
     let html = include_str!("ui.html")
         .replace("/* STYLE */", include_str!("ui.css"))
         .replace("/* SCRIPT */", include_str!("ui.js"));
+    let png = Rc::new(RefCell::new(Vec::new()));
+    let served = Rc::clone(&png);
     let webview = builder
-        .with_html(html)
+        .with_custom_protocol("replot".into(), move |_, req| {
+            let (status, mime, body): (_, _, Cow<'static, [u8]>) = match req.uri().path() {
+                "/" => (
+                    200,
+                    "text/html; charset=utf-8",
+                    html.as_bytes().to_vec().into(),
+                ),
+                "/plot.png" => (200, "image/png", served.borrow().clone().into()),
+                _ => (404, "text/plain", (&[][..]).into()),
+            };
+            wry::http::Response::builder()
+                .status(status)
+                .header("Content-Type", mime)
+                .header("Cache-Control", "no-store")
+                .body(body)
+                .expect("static response headers are valid")
+        })
+        .with_url("replot://localhost/")
         .with_initialization_script(format!("window.isMac = {}", cfg!(target_os = "macos")))
         .with_ipc_handler(move |request| {
             let action = match request.body().as_str() {
                 "open" => Action::Open,
                 "paste" => Action::Paste,
-                _ => return,
+                message => {
+                    let Ok((w, h, dpr)) = serde_json::from_str::<(u32, u32, f32)>(message) else {
+                        return;
+                    };
+                    Action::Resize(w, h, dpr)
+                }
             };
             let _ = ipc.send_event(action);
         })
@@ -129,9 +151,17 @@ fn run() -> Result<()> {
         })
         .build(&window)
         .context("Не удалось открыть окно просмотра")?;
+    let mut table: Option<Table> = None;
+    let mut revision = 0_u64;
+    let mut chart = Chart {
+        width: 640,
+        height: 480,
+        dpi: 96.,
+        ..Chart::default()
+    };
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
-        let result = match event {
+        let loaded = match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -148,13 +178,43 @@ fn run() -> Result<()> {
                 else {
                     return;
                 };
-                open_file(path)
+                Some(open_file(path))
             }
-            Event::UserEvent(Action::Drop(path)) => open_file(path),
-            Event::UserEvent(Action::Paste) => paste(),
-            Event::UserEvent(Action::Hover(on)) => Ok(json!({"hover": on})),
+            Event::UserEvent(Action::Drop(path)) => Some(open_file(path)),
+            Event::UserEvent(Action::Paste) => Some(paste()),
+            Event::UserEvent(Action::Hover(on)) => {
+                if let Err(e) = webview.evaluate_script(&format!("receive({{hover:{on}}})")) {
+                    eprintln!("Не удалось обновить окно: {e}");
+                }
+                return;
+            }
+            Event::UserEvent(Action::Resize(w, h, dpr)) => {
+                (chart.width, chart.height, chart.dpi) = (w, h, 96. * dpr);
+                if table.is_none() {
+                    return;
+                }
+                None
+            }
             _ => return,
         };
+        let result = (|| -> Result<_> {
+            let document = loaded.transpose()?;
+            let current = document
+                .as_ref()
+                .map(|(_, t)| t)
+                .or(table.as_ref())
+                .context("Таблица не открыта")?;
+            let bytes = render_png(current, &chart)?;
+            revision += 1;
+            let mut message = json!({"plot": format!("/plot.png?v={revision}")});
+            if let Some((name, new_table)) = document {
+                message["rows"] = json!(new_table.info()?);
+                message["name"] = json!(name);
+                table = Some(new_table);
+            }
+            png.replace(bytes);
+            Ok(message)
+        })();
         let message = result.unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
         if let Some(name) = message["name"].as_str() {
             window.set_title(name);

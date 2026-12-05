@@ -11,11 +11,10 @@ fn format_name(format: ValueFormat) -> &'static str {
 }
 
 impl Table {
-    /// Labels and values shared by the command and the window.
-    pub fn info(&self) -> Result<Vec<(&'static str, String)>, unplot::Error> {
+    /// Minimum and maximum data values for X and Y, including unwrapped clock times.
+    pub fn bounds(&self) -> [[f64; 2]; 2] {
         let mut x = [f64::INFINITY, f64::NEG_INFINITY];
         let mut y = x;
-        let mut rows = 0;
         for &row in self.parts.iter().flatten() {
             let (a, b, c, d) = match row {
                 Row::Point { x, y } => (x, x, y, y),
@@ -24,8 +23,14 @@ impl Table {
             };
             x = [x[0].min(a), x[1].max(b)];
             y = [y[0].min(c), y[1].max(d)];
-            rows += 1;
         }
+        [x, y]
+    }
+
+    /// Labels and values shared by the command and the window.
+    pub fn info(&self) -> Result<Vec<(&'static str, String)>, unplot::Error> {
+        let [x, y] = self.bounds();
+        let rows: usize = self.parts.iter().map(Vec::len).sum();
         let range =
             |values: [f64; 2], format: ValueFormat, resolution| -> Result<String, unplot::Error> {
                 let mut labels = Vec::new();

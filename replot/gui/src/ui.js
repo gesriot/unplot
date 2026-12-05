@@ -24,6 +24,10 @@ function receive(message) {
   error.textContent = message.error || "";
   error.hidden = !message.error;
   if (message.error) return;
+  const plot = byId("plot");
+  plot.src = message.plot;
+  plot.hidden = false;
+  if (!message.rows) return;
   byId("source").textContent = message.name;
   byId("prompt").hidden = true;
   const summary = byId("summary");
@@ -36,3 +40,25 @@ function receive(message) {
     summary.append(dt, dd);
   }
 }
+
+const stage = byId("stage");
+let timer;
+let lastSize;
+function resizePlot() {
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    const ratio = window.devicePixelRatio || 1;
+    const width = Math.round(stage.clientWidth * ratio);
+    const height = Math.round(stage.clientHeight * ratio);
+    const size = JSON.stringify([width, height, ratio]);
+    if (width && height && size !== lastSize) { send(size); lastSize = size; }
+  }, 65);
+}
+new ResizeObserver(resizePlot).observe(stage);
+function watchDensity() {
+  matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener("change", () => {
+    resizePlot();
+    watchDensity();
+  }, { once: true });
+}
+watchDensity();

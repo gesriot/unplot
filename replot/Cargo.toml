@@ -8,6 +8,11 @@ license = "MIT"
 unplot = { path = ".." }
 anyhow = "1"
 thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
+ab_glyph = "0.2"
+png = "0.18"
+tempfile = "3"
 
 [dev-dependencies]
 serde_json = "1"

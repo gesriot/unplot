@@ -49,20 +49,26 @@ logBoxes.forEach((box, i) => {
 });
 
 function blankAxes() {
-  return {points: [null, null, null], values: ["", "", "", ""], scales: ["linear", "linear"], step: 0};
+  return {points: [null, null, null], values: ["", "", "", ""], scales: ["linear", "linear"], step: 0, area: null};
 }
 
 let model = blankAxes(), entries = [], entry = 0, paused = false;
 let moving = null, frameRequest = 0, revision = 0, checked = null, inFlight = false;
 let confirmField = null, requiredFields = [], lastPoint = null;
 
-function resetAxes() {
+function resetAxes(state) {
   // Give the new image fresh native text editors, including their undo state.
   inputs = fieldNames.map(makeField);
   moving = null;
   cursor = drag = null;
   paused = false;
   model = blankAxes();
+  adjustedArea = false;
+  if (state) {
+    Object.assign(model, {points: state.points, values: state.values, scales: state.scales, step: 3});
+    if (state.quad) adjustedArea = restoreArea(state.quad);
+  }
+  checkpoint = adjustedArea ? null : JSON.stringify(model);
   entries = [{snapshot: JSON.stringify(model), action: "open"}];
   entry = 0;
   byId("fields").hidden = byId("axis-controls").hidden = false;
@@ -104,6 +110,14 @@ function updateHistoryButtons() {
 }
 
 function panel() {
+  updateTitle();
+  const ready = model.step === 3 && (checked?.ready || (!checked && moving?.preview));
+  byId("area-controls").hidden = !ready;
+  byId("area-status").textContent = model.area ? "Область изменена" : "Область по умолчанию";
+  byId("reset-area").disabled = !model.area;
+  byId("area-note").textContent = adjustedArea && model.area
+    ? "Область проекта приведена к прямоугольнику вдоль осей."
+    : (!model.area && checked?.areaError || "");
   const k = model.step;
   const phrases = ["начало отсчёта O", "отметку Xmax на оси X", "отметку Ymax на пунктирной прямой"];
   byId("progress").textContent = k === 3 && checked?.ready ? "Готово" : k + " из 3";
@@ -200,9 +214,13 @@ function requestOverlay() {
   });
 }
 
+function rawPoint() {
+  return [(cursor.x - left) / scale, (cursor.y - topOffset) / scale];
+}
+
 function imagePoint(clamp = false) {
   if (!cursor || !picture) return null;
-  const x = (cursor.x - left) / scale, y = (cursor.y - topOffset) / scale;
+  const [x, y] = rawPoint();
   const w = picture.naturalWidth, h = picture.naturalHeight;
   if (clamp) return [Math.min(w, Math.max(0, x)), Math.min(h, Math.max(0, y))];
   return x >= 0 && x < w && y >= 0 && y < h ? [x, y] : null;
@@ -229,8 +247,7 @@ function projectY(p) {
 }
 
 function markDown(event) {
-  const p = imagePoint();
-  if (!p) return;
+  const p = rawPoint();
   let hit = -1, nearest = 9;
   model.points.forEach((q, i) => {
     if (!q) return;
@@ -240,9 +257,13 @@ function markDown(event) {
   event.preventDefault();
   canvas.focus({preventScroll: true});
   if (hit >= 0) {
-    moving = {index: hit, start: p, before: model.points.slice(), moved: false};
+    const quad = currentQuad();
+    const preview = quad && boundsOf(quad, areaFrame());
+    moving = {index: hit, start: p, before: model.points.slice(), preview, moved: false};
     canvas.setPointerCapture(event.pointerId);
-  } else if (!paused && model.step < 3 && !model.points[model.step]) {
+  } else if ((moving = sideAt(p))) {
+    canvas.setPointerCapture(event.pointerId);
+  } else if (imagePoint() && !paused && model.step < 3 && !model.points[model.step]) {
     const k = model.step;
     model.points[k] = k === 2 ? projectY(p) : p;
     record("place");
@@ -254,6 +275,7 @@ function markDown(event) {
 
 function markMove() {
   if (!moving) return;
+  if ("side" in moving) { moveSide(rawPoint()); return; }
   const p = imagePoint(true);
   if (!p) return;
   const {index: i, before, start} = moving;
@@ -273,14 +295,15 @@ function markUp(event) {
   const {moved, index} = moving;
   moving = null;
   if (moved) record("move");
-  else inputs[firstField[index]].focus({preventScroll: true});
+  else if (index !== undefined) inputs[firstField[index]].focus({preventScroll: true});
   panel();
   coordinates();
 }
 
 function cancelMarkDrag() {
   if (!moving) return false;
-  model.points = moving.before;
+  if ("side" in moving) model.area = moving.before;
+  else model.points = moving.before;
   moving = null;
   changed();
   return true;
@@ -318,6 +341,7 @@ function drawOverlay() {
   ink.clearRect(0, 0, w, h);
   if (!picture) return;
   const accent = getComputedStyle(overlay).getPropertyValue("--accent-2").trim();
+  drawArea(accent);
   const [o, , y] = model.points, n = normal();
   if (n) {
     ink.save();
@@ -359,8 +383,9 @@ function drawOverlay() {
     ink.strokeStyle = "white"; ink.lineWidth = 3; ink.stroke();
     ink.strokeStyle = accent; ink.lineWidth = 1.5; ink.stroke();
   }
-  if (p && !drag && !spaceDown && scale < 8 &&
-      (moving || (!paused && model.step < 3 && !model.points[model.step]))) drawLoupe(p, w, h);
+  const focus = moving && cursor ? rawPoint() : p;
+  if (focus && !drag && !spaceDown && scale < 8 &&
+      (moving || (!paused && model.step < 3 && !model.points[model.step]))) drawLoupe(focus, w, h);
 }
 
 function drawLoupe(p, w, h) {

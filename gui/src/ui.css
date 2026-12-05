@@ -75,3 +75,12 @@ dd { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-n
 .scales input { accent-color: var(--accent-2); }
 .history { flex-wrap: wrap; }
 .history button { padding: 4px 9px; font-size: 13px; }
+
+#area-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin: 12px 0; }
+#area-status { font-size: 13px; }
+#reset-area { padding: 4px 9px; font-size: 13px; }
+#area-note:empty { display: none; }
+dialog { border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; color: var(--text); background: var(--panel); box-shadow: var(--shadow); }
+dialog::backdrop { background: rgba(18,27,38,.36); }
+dialog h2 { font-size: 18px; }
+dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }

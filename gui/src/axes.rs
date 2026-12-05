@@ -9,15 +9,39 @@ type Point = [f64; 2];
 pub(crate) enum Message {
     Open,
     Paste,
-    Calibrate { revision: u64, draft: Draft },
-    Cursor { revision: u64, point: Point },
+    Proceed,
+    Cancel,
+    Displayed {
+        ok: bool,
+    },
+    Save {
+        draft: Draft,
+        area: Option<[[f64; 2]; 4]>,
+        save_as: bool,
+    },
+    Calibrate {
+        revision: u64,
+        draft: Draft,
+    },
+    Cursor {
+        revision: u64,
+        point: Point,
+    },
 }
 
 #[derive(Deserialize)]
 pub(crate) struct Draft {
-    points: [Option<Point>; 3],
-    values: [String; 4],
-    scales: [Scale; 2],
+    pub(crate) points: [Option<Point>; 3],
+    pub(crate) values: [String; 4],
+    pub(crate) scales: [Scale; 2],
+}
+
+impl Draft {
+    pub(crate) fn into_axes(self) -> [AxisInput; 2] {
+        let [x0, y0, x, y] = self.values;
+        let axis = |values, scale| AxisInput { values, scale };
+        [axis([x0, x], self.scales[0]), axis([y0, y], self.scales[1])]
+    }
 }
 
 #[derive(Default)]
@@ -44,19 +68,8 @@ impl Axes {
             });
             errors[i] = result.err().map(|e| e.to_string());
         }
-        let [x0, y0, x, y] = draft.values;
-        let [sx, sy] = draft.scales;
-        let inputs = [
-            AxisInput {
-                values: [x0, x],
-                scale: sx,
-            },
-            AxisInput {
-                values: [y0, y],
-                scale: sy,
-            },
-        ];
         let [o, x, y] = draft.points;
+        let inputs = draft.into_axes();
         for (i, mark) in [x, y].into_iter().enumerate() {
             if let (Some(o), Some(p)) = (o, mark)
                 && errors[i].is_none()
@@ -75,7 +88,7 @@ impl Axes {
             }
         }
         self.current = None;
-        if let [Some(o), Some(x), Some(y)] = draft.points
+        if let [Some(o), Some(x), Some(y)] = [o, x, y]
             && errors.iter().all(Option::is_none)
         {
             match Calibration::new([o, x, y], &inputs[0], &inputs[1]) {
@@ -83,7 +96,12 @@ impl Axes {
                 Err(e) => errors[3] = Some(e.to_string()),
             }
         }
-        json!({"checked":revision, "kinds":kinds, "labels":labels, "errors":errors, "ready":self.current.is_some()})
+        let area = self.current.map(|(_, c)| c.search_area(2.));
+        let (area, area_error) = match area.transpose() {
+            Ok(area) => (area, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        json!({"defaultArea":area, "areaError":area_error, "checked":revision, "kinds":kinds, "labels":labels, "errors":errors, "ready":self.current.is_some()})
     }
 
     pub(crate) fn cursor(&self, revision: u64, point: Point) -> Value {

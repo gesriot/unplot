@@ -1,12 +1,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod axes;
+mod document;
 
 use axes::{Axes, Message};
+use document::{Document, name};
 use std::{borrow::Cow, cell::RefCell, path::PathBuf, process::ExitCode, rc::Rc, thread};
 
 use anyhow::{Context, Result};
-use serde_json::json;
+use serde_json::{Value, json};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -20,16 +22,11 @@ enum Source {
     Clipboard,
 }
 
-fn read_image(source: Source) -> Result<(String, Vec<u8>)> {
-    let (name, image) = match source {
-        Source::File(path) => {
-            let image = unplot::load(&path)?;
-            let name = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy();
-            (name.into_owned(), image)
-        }
+type Loaded = (Document, Value, Vec<u8>);
+
+fn load(source: Source) -> Result<Loaded> {
+    match source {
+        Source::File(path) => Document::open(path),
         Source::Clipboard => {
             let mut clipboard =
                 arboard::Clipboard::new().context("Не удалось открыть буфер обмена")?;
@@ -48,23 +45,41 @@ fn read_image(source: Source) -> Result<(String, Vec<u8>)> {
                 .height
                 .try_into()
                 .context("Слишком большая высота изображения")?;
-            (
-                "Буфер обмена".into(),
-                unplot::from_rgba(width, height, &data.bytes)?,
-            )
+            let bytes = unplot::encode_png(&unplot::from_rgba(width, height, &data.bytes)?)?;
+            Ok((Document::clipboard(bytes.clone()), Value::Null, bytes))
         }
-    };
-    Ok((
-        name,
-        unplot::encode_png(&image).context("Не удалось подготовить изображение к показу")?,
-    ))
+    }
+}
+
+enum Intent {
+    Load(Source),
+    Close,
 }
 
 enum Action {
     Window(Message),
-    Load(Source),
+    Request(Intent),
     Hover(bool),
-    Finished(u64, Result<(String, Vec<u8>)>),
+    Finished(Result<Loaded>),
+}
+
+fn save_location(doc: &Document, save_as: bool) -> Option<PathBuf> {
+    if !save_as && let Some(file) = &doc.file {
+        return Some(file.clone());
+    }
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Сохранить проект")
+        .add_filter("Проект Unplot", &["json"])
+        .set_file_name(doc.suggested_name());
+    if let Some(dir) = doc
+        .file
+        .as_ref()
+        .or(doc.image.as_ref())
+        .and_then(|p| p.parent())
+    {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
 }
 
 fn error_dialog(message: &str) {
@@ -78,8 +93,20 @@ fn error_dialog(message: &str) {
 // Without an Edit menu, WebKit on macOS ignores Cmd+X, Cmd+C, Cmd+V and Cmd+A in text fields.
 // The page sees these keys first, so the window's own shortcuts still win.
 #[cfg(target_os = "macos")]
-fn app_menu() -> Result<muda::Menu> {
+fn app_menu(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<muda::Menu> {
+    use muda::accelerator::{Accelerator, Code, Modifiers};
     use muda::{Menu, PredefinedMenuItem as Item, Submenu};
+    let quit = muda::MenuItem::with_id(
+        "quit",
+        "Завершить Unplot",
+        true,
+        Some(Accelerator::new(Modifiers::META, Code::KeyQ)),
+    );
+    muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: muda::MenuEvent| {
+        if event.id == "quit" {
+            let _ = proxy.send_event(Action::Request(Intent::Close));
+        }
+    })));
     let app = Submenu::with_items(
         "Unplot",
         true,
@@ -87,7 +114,7 @@ fn app_menu() -> Result<muda::Menu> {
             &Item::hide(Some("Скрыть Unplot")),
             &Item::hide_others(Some("Скрыть остальные")),
             &Item::separator(),
-            &Item::quit(Some("Завершить Unplot")),
+            &quit,
         ],
     )?;
     let edit = Submenu::with_items(
@@ -110,7 +137,7 @@ fn run() -> Result<()> {
     let proxy = events.create_proxy();
     // The event loop never returns, so the menu stays alive with the application.
     #[cfg(target_os = "macos")]
-    let _menu = app_menu().context("Не удалось создать меню")?;
+    let _menu = app_menu(proxy.clone()).context("Не удалось создать меню")?;
     let window = Rc::new(
         WindowBuilder::new()
             .with_title("Unplot")
@@ -145,6 +172,14 @@ fn run() -> Result<()> {
                     include_str!("ui.html").as_bytes().into(),
                 ),
                 "/ui.css" => ("text/css", include_str!("ui.css").as_bytes().into()),
+                "/area.js" => (
+                    "text/javascript; charset=utf-8",
+                    include_str!("area.js").as_bytes().into(),
+                ),
+                "/project.js" => (
+                    "text/javascript; charset=utf-8",
+                    include_str!("project.js").as_bytes().into(),
+                ),
                 "/axes.js" => (
                     "text/javascript; charset=utf-8",
                     include_str!("axes.js").as_bytes().into(),
@@ -188,7 +223,8 @@ fn run() -> Result<()> {
                     if let DragDropEvent::Drop { paths, .. } = event
                         && let Some(path) = paths.into_iter().next()
                     {
-                        let _ = drop_events.send_event(Action::Load(Source::File(path)));
+                        let _ = drop_events
+                            .send_event(Action::Request(Intent::Load(Source::File(path))));
                     }
                 }
                 _ => {}
@@ -199,7 +235,11 @@ fn run() -> Result<()> {
         .context("Не удалось запустить окно просмотра")?;
 
     let mut axes = Axes::default();
-    let mut latest = 0;
+    let mut document = None::<Document>;
+    let mut staged = None;
+    let mut pending = None;
+    let mut loading = false;
+    let mut latest = 0u64;
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         let notify = |message| {
@@ -212,21 +252,23 @@ fn run() -> Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *flow = ControlFlow::Exit,
+            } => {
+                let _ = proxy.send_event(Action::Request(Intent::Close));
+            }
             Event::UserEvent(Action::Window(Message::Open)) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Открыть картинку")
+                    .set_title("Открыть картинку или проект")
                     .add_filter(
-                        "Изображения",
-                        &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"],
+                        "Картинки и проекты",
+                        &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp", "json"],
                     )
                     .pick_file()
                 {
-                    let _ = proxy.send_event(Action::Load(Source::File(path)));
+                    let _ = proxy.send_event(Action::Request(Intent::Load(Source::File(path))));
                 }
             }
             Event::UserEvent(Action::Window(Message::Paste)) => {
-                let _ = proxy.send_event(Action::Load(Source::Clipboard));
+                let _ = proxy.send_event(Action::Request(Intent::Load(Source::Clipboard)));
             }
             Event::UserEvent(Action::Window(Message::Calibrate { revision, draft })) => {
                 notify(axes.update(revision, draft))
@@ -235,30 +277,68 @@ fn run() -> Result<()> {
                 notify(axes.cursor(revision, point))
             }
             Event::UserEvent(Action::Hover(on)) => notify(json!({ "hover": on })),
-            Event::UserEvent(Action::Load(source)) => {
-                latest += 1;
-                let id = latest;
-                notify(json!({ "loading": id }));
-                let sender = proxy.clone();
-                if let Err(err) = thread::Builder::new().spawn(move || {
-                    let _ = sender.send_event(Action::Finished(id, read_image(source)));
-                }) {
-                    eprintln!("{err}");
-                    notify(json!({ "error": "Не удалось начать загрузку" }));
-                }
+            // During loading the user has already agreed to leave the previous document.
+            Event::UserEvent(Action::Request(Intent::Close)) if loading || document.is_none() => {
+                *flow = ControlFlow::Exit;
             }
-            Event::UserEvent(Action::Finished(id, result)) if id == latest => match result {
-                Ok((name, bytes)) => {
-                    let path = format!("/image/{id}.png");
-                    let message = json!({ "id": id, "name": name, "path": path });
+            Event::UserEvent(Action::Request(intent)) if pending.is_none() && !loading => {
+                pending = Some(intent);
+                notify(json!({"guard": true}));
+            }
+            Event::UserEvent(Action::Window(Message::Cancel)) => pending = None,
+            Event::UserEvent(Action::Window(Message::Proceed)) => match pending.take() {
+                Some(Intent::Close) => *flow = ControlFlow::Exit,
+                Some(Intent::Load(source)) => {
+                    loading = true;
+                    latest += 1;
+                    notify(json!({"loading": latest}));
+                    let sender = proxy.clone();
+                    if let Err(err) = thread::Builder::new().spawn(move || {
+                        let _ = sender.send_event(Action::Finished(load(source)));
+                    }) {
+                        loading = false;
+                        eprintln!("{err}");
+                        notify(json!({"error": "Не удалось начать загрузку"}));
+                    }
+                }
+                None => {}
+            },
+            Event::UserEvent(Action::Finished(result)) => match result {
+                Ok((doc, state, bytes)) => {
+                    let path = format!("/image/{latest}.png");
+                    let message = json!({
+                        "id": latest, "title": doc.title(), "state": state, "path": path,
+                        "name": doc.image.as_deref().map(name).unwrap_or_else(|| "Буфер обмена".into())
+                    });
+                    staged = Some(doc);
                     png.replace(Some((path, bytes)));
                     notify(message);
                 }
                 Err(err) => {
-                    eprintln!("{err:#}");
-                    notify(json!({ "error": err.to_string() }));
+                    loading = false;
+                    notify(json!({"error":err.to_string()}));
                 }
             },
+            Event::UserEvent(Action::Window(Message::Displayed { ok })) => {
+                loading = false;
+                if let Some(doc) = staged.take() && ok {
+                    document = Some(doc);
+                }
+            }
+            Event::UserEvent(Action::Window(Message::Save { draft, area, save_as })) => {
+                let Some(doc) = &mut document else {
+                    notify(json!({"error": "Откройте картинку перед сохранением проекта."}));
+                    return;
+                };
+                let Some(path) = save_location(doc, save_as) else {
+                    notify(json!({"saveCancelled":true}));
+                    return;
+                };
+                match doc.save(&path, draft, area) {
+                    Ok(()) => notify(json!({"saved":doc.title(), "name":doc.image.as_deref().map(name)})),
+                    Err(e) => notify(json!({"error":e.to_string()})),
+                }
+            }
             _ => {}
         }
     })

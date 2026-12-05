@@ -26,15 +26,18 @@ byId("fit").onclick = fit;
 byId("actual").onclick = () => zoom(1, center());
 
 function receive(message) {
+  if (projectReply(message)) return;
   if ("checked" in message || "cursor" in message) {
     axesReply(message);
   } else if ("hover" in message) {
     byId("stage").classList.toggle("hover", message.hover);
   } else if ("loading" in message) {
+    setBusy(true);
     latest = message.loading;
     byId("loading").hidden = false;
     byId("error").hidden = true;
   } else if (message.error) {
+    stopOperation();
     byId("message").textContent = message.error;
     byId("loading").hidden = true;
     byId("error").hidden = false;
@@ -43,9 +46,12 @@ function receive(message) {
     next.onload = () => {
       if (message.id !== latest) return;
       picture = next;
-      resetAxes();
-      document.title = "Unplot – " + message.name;
-      byId("filename").textContent = byId("name").textContent = message.name;
+      documentName = message.title;
+      resetAxes(message.state);
+      send({cmd: "displayed", ok: true});
+      setBusy(false);
+      byId("filename").textContent = documentName;
+      byId("name").textContent = message.name;
       byId("size").textContent = next.naturalWidth + " × " + next.naturalHeight + " пкс";
       byId("loading").hidden = byId("empty").hidden = true;
       byId("fit").disabled = byId("actual").disabled = false;
@@ -53,7 +59,10 @@ function receive(message) {
       canvas.focus({ preventScroll: true });
     };
     next.onerror = () => {
-      if (message.id === latest) receive({ error: "Не удалось показать изображение" });
+      if (message.id === latest) {
+        send({cmd: "displayed", ok: false});
+        receive({ error: "Не удалось показать изображение" });
+      }
     };
     next.src = message.path;
   }
@@ -207,9 +216,14 @@ window.addEventListener("blur", () => {
 });
 window.addEventListener("keyup", event => { if (event.code === "Space") setSpace(false); });
 window.addEventListener("keydown", event => {
-  if (event.isComposing) return;
+  if (event.isComposing || busy || byId("unsaved").open) return;
   if (event.key === "Escape" && picture) { event.preventDefault(); escapeAxes(); return; }
   const modifier = window.isMac ? event.metaKey : event.ctrlKey;
+  if (modifier && !event.altKey && event.code === "KeyS") {
+    event.preventDefault();
+    if (!event.repeat) startSave(event.shiftKey);
+    return;
+  }
   if (event.target.matches('input[type="text"]') && !(modifier && event.code === "KeyO")) {
     // A standalone macOS webview has no Edit menu to invoke the text undo manager.
     if (window.isMac && modifier && !event.altKey && event.code === "KeyZ") {

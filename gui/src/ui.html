@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="ui.css">
   <script defer src="ui.js"></script>
   <script defer src="axes.js"></script>
+  <script defer src="area.js"></script>
+  <script defer src="project.js"></script>
 </head>
 <body>
   <header>
@@ -14,16 +16,18 @@
     <span id="filename"></span>
     <button data-command="open">Открыть…</button>
     <button data-command="paste">Вставить</button>
+    <button id="save">Сохранить</button>
+    <button id="save-as">Сохранить как…</button>
   </header>
   <main>
     <div id="stage">
       <canvas tabindex="0" aria-label="Просмотр картинки"></canvas>
       <canvas id="overlay" aria-hidden="true"></canvas>
       <section id="empty">
-        <h2>Перетащите картинку с графиком</h2>
+        <h2>Перетащите картинку или проект</h2>
         <p>или вставьте из буфера обмена (<span id="paste-key"></span>)</p>
         <button class="primary" data-command="open">Открыть…</button>
-        <small>PNG · JPEG · BMP · GIF · TIFF · WebP</small>
+        <small>PNG · JPEG · BMP · GIF · TIFF · WebP · JSON</small>
       </section>
       <div id="loading" role="status" hidden>Загрузка…</div>
       <div id="error" role="alert" hidden><span id="message"></span><button id="dismiss">Закрыть</button></div>
@@ -38,6 +42,10 @@
       <div id="axis-controls" hidden>
         <div class="scales"><label><input type="checkbox" id="log-x"> лог. X</label>
           <label><input type="checkbox" id="log-y"> лог. Y</label></div>
+        <div id="area-controls" hidden>
+          <span id="area-status"></span><button id="reset-area">Сбросить область</button>
+          <p id="area-note" class="hint"></p>
+        </div>
         <div class="history"><button id="resume" hidden>Продолжить</button>
           <button id="undo" disabled>Отменить</button><button id="redo" disabled>Повторить</button></div>
       </div>
@@ -52,5 +60,13 @@
     <p class="hint">Масштаб – щипок, <span id="wheel-key"></span> + колесо или клавиши + и −.</p>
     <p class="hint">Сдвиг – прокрутка или перетаскивание с пробелом либо средней кнопкой мыши.</p>
   </aside>
+  <dialog id="unsaved" aria-labelledby="unsaved-title">
+    <h2 id="unsaved-title">Сохранить изменения?</h2>
+    <form method="dialog">
+      <button value="cancel" autofocus>Отмена</button>
+      <button value="discard">Не сохранять</button>
+      <button class="primary" value="save">Сохранить</button>
+    </form>
+  </dialog>
 </body>
 </html>

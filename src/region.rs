@@ -3,7 +3,7 @@ use std::ops::Range;
 
 pub(crate) type Quad = [[f64; 2]; 4];
 
-fn convex(area: &Quad) -> bool {
+pub(crate) fn convex(area: &Quad) -> bool {
     let mut turns = [0.; 4];
     for (i, turn) in turns.iter_mut().enumerate() {
         let [a, b, c] = [area[i], area[(i + 1) % 4], area[(i + 2) % 4]];

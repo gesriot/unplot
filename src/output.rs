@@ -7,7 +7,8 @@ const SINGLE_PIXEL_PEN: f64 = 1.25; // Includes a small fringe around a one-pixe
 /// Pixel tolerance used for automatic polyline simplification.
 pub const DEFAULT_TOLERANCE: f64 = 0.16;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum OutputMode {
     Columns,
@@ -381,7 +382,7 @@ pub fn build_output(
     build_output_smoothed(parts, filled, width, frame, mode, 0)
 }
 
-fn validate_window(window: usize) -> Result<(), Error> {
+pub(crate) fn validate_window(window: usize) -> Result<(), Error> {
     if window != 0 && (window < 3 || window.is_multiple_of(2)) {
         return Err(Error::InvalidSmoothWindow);
     }

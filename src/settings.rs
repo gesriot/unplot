@@ -1,10 +1,11 @@
 use crate::{Error, Frame, Output, OutputMode, RgbImage, Trace, TraceParams};
 
 /// Tracing and presentation controls in image pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct Settings {
     /// Color, membership thresholds and continuity of the selected stroke.
+    #[serde(flatten)]
     pub params: TraceParams,
     /// Override the measured pen thickness in pixels.
     pub line_width: Option<f64>,
@@ -32,6 +33,27 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn valid_path(&self, max_width: f64) -> bool {
+        let params = &self.params;
+        params.color_tolerance.is_finite()
+            && params.color_tolerance > 0.
+            && self.line_width.is_none_or(|w| w > 0. && w <= max_width)
+            && self.end_gap_px.is_none_or(|v| v.is_finite() && v >= 0.)
+            && params.weak_threshold > 0.
+            && params.weak_threshold <= params.strong_threshold
+            && params.strong_threshold <= 1.
+            && [
+                self.speck_radius,
+                params.jump_penalty,
+                params.gap_penalty,
+                params.gap_open,
+                params.max_gap_px,
+                params.max_gap_widths,
+            ]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
+    }
+
     /// Measure the path and its stroke profiles inside the search area.
     pub fn trace(
         &self,
@@ -48,9 +70,11 @@ impl Settings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Preset {
+    #[default]
     Auto,
     Smooth,
     Steps,

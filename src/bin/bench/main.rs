@@ -5,6 +5,7 @@ mod report;
 mod settings;
 mod transitions;
 mod truth;
+mod values;
 
 use std::{
     env, fs, io,
@@ -37,6 +38,7 @@ const COLUMNS: [&str; 6] = [
 ];
 
 struct Case {
+    calibration: values::Check,
     path: PathBuf,
     family: String,
     tags: Vec<String>,
@@ -77,7 +79,9 @@ enum Color {
 }
 
 #[derive(Clone, Copy)]
-struct Options {
+struct Options<'a> {
+    projects: Option<&'a Path>,
+    preset: unplot::Preset,
     algorithm: Algorithm,
     color: Color,
     jitter: f64,
@@ -86,7 +90,7 @@ struct Options {
     settings: unplot::Settings,
 }
 
-fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
+fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
     let truth = Truth::read(&path)?;
     let image_path = path.with_file_name(&truth.image);
     let image = unplot::load(&image_path)?;
@@ -96,11 +100,18 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
         image_path.display()
     );
     let (frame, area) = truth.placement(&path, options.jitter, options.grow)?;
-    let start = Instant::now();
     let mut settings = options.settings;
     if matches!(options.color, Color::Truth) {
         settings.params.line_color = Some(truth.line.color);
     }
+    let (mut project, expected) = truth.project()?;
+    let calibration = values::check(&truth, &project, expected)?;
+    if let Some(dir) = options.projects {
+        project.points = truth.shifted_marks(&path, options.jitter)?;
+        project.area = Some(area);
+        values::save(project, dir, &path, options.preset, settings)?;
+    }
+    let start = Instant::now();
     let (output, raw, used_color, filled, pen, quality) = match options.algorithm {
         Algorithm::Trace => {
             let t = settings.trace(&image, &frame, &area)?;
@@ -179,6 +190,7 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
             })
         });
     Ok(Case {
+        calibration,
         reference_parts: truth.curve.len(),
         crosses_break,
         quality,
@@ -227,7 +239,12 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
     })
 }
 
-fn read_folder(folder: &Path, real: bool, options: Options, cases: &mut Vec<Case>) -> Result<()> {
+fn read_folder(
+    folder: &Path,
+    real: bool,
+    options: Options<'_>,
+    cases: &mut Vec<Case>,
+) -> Result<()> {
     let entries = match fs::read_dir(folder) {
         Err(err) if real && err.kind() == io::ErrorKind::NotFound => {
             println!(
@@ -342,6 +359,15 @@ fn table(cases: &[Case]) {
     groups.push((
         "без искажений со сглаживанием",
         subset(&|c| distortion(c).is_none() && !c.tags.iter().any(|t| t == "aa-off")),
+    ));
+    groups.push((
+        "JPEG ≥ 50",
+        subset(&|c| {
+            c.tags
+                .iter()
+                .filter_map(|t| t.strip_prefix("jpeg-"))
+                .any(|q| q.parse::<u32>().is_ok_and(|v| v >= 50))
+        }),
     ));
     for k in DISTORTIONS {
         groups.push((k, subset(&|c| distortion(c) == Some(k))));
@@ -501,7 +527,10 @@ fn run() -> Result<()> {
     let mut folders = Vec::new();
     let mut csv = None;
     let mut compare = None;
+    let mut projects = None;
     let mut options = Options {
+        projects: None,
+        preset: Default::default(),
         algorithm: Algorithm::Trace,
         color: Color::Auto,
         jitter: 0.,
@@ -596,9 +625,14 @@ fn run() -> Result<()> {
             } else {
                 options.jitter = distance;
             }
+        } else if arg == "--write-projects" {
+            projects = Some(PathBuf::from(
+                args.next()
+                    .context("После --write-projects укажите папку")?,
+            ));
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--compare ФАЙЛ.csv] [--preset auto|smooth|steps|noisy|dashed|scan] [--set параметр=значение] [--output columns|simplified[=PX]|steps|envelope|auto] [--smooth N] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
+                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--write-projects ПАПКА] [--compare ФАЙЛ.csv] [--preset auto|smooth|steps|noisy|dashed|scan] [--set параметр=значение] [--output columns|simplified[=PX]|steps|envelope|auto] [--smooth N] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
@@ -610,7 +644,9 @@ fn run() -> Result<()> {
     if folders.is_empty() {
         folders.push("bench/data".into());
     }
+    options.projects = projects.as_deref();
     if let Some(preset) = preset {
+        options.preset = preset;
         options.settings = preset.settings();
     } else {
         options.settings.output = unplot::OutputMode::Columns;
@@ -628,6 +664,7 @@ fn run() -> Result<()> {
         .unwrap_or_else(|| "bench/real".into());
     read_folder(&real, true, options, &mut cases)?;
     table(&cases);
+    values::table(&cases);
     if options.settings.output == unplot::OutputMode::Envelope {
         envelope::table(&cases);
     }

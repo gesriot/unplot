@@ -9,7 +9,7 @@ use crate::{
 
 const PEN_CORE: f32 = 0.78; // Strong short profiles estimate the pen independently of faint fringes.
 const AXIS_SNAP_DEGREES: f64 = 0.5; // Shallow calibration tilt still admits sampling on source columns.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TraceParams {
     /// Optional nominal or sampled stroke color in 8-bit sRGB.
     pub line_color: Option<[u8; 3]>,
@@ -105,26 +105,7 @@ pub(crate) fn trace_with(
     settings: &crate::Settings,
 ) -> Result<Trace, Error> {
     let params = &settings.params;
-    if !(params.color_tolerance.is_finite()
-        && params.color_tolerance > 0.
-        && settings.line_width.is_none_or(|w| {
-            w > 0. && w <= f64::from(image.width()).hypot(f64::from(image.height()))
-        })
-        && settings.end_gap_px.is_none_or(|v| v.is_finite() && v >= 0.)
-        && params.weak_threshold > 0.
-        && params.weak_threshold <= params.strong_threshold
-        && params.strong_threshold <= 1.
-        && [
-            settings.speck_radius,
-            params.jump_penalty,
-            params.gap_penalty,
-            params.gap_open,
-            params.max_gap_px,
-            params.max_gap_widths,
-        ]
-        .iter()
-        .all(|v| v.is_finite() && *v >= 0.))
-    {
+    if !settings.valid_path(f64::from(image.width()).hypot(f64::from(image.height()))) {
         return Err(Error::InvalidTraceParams);
     }
     let region = Region::new(image, area)?;

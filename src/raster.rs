@@ -13,6 +13,16 @@ const MAX_DECODE_BYTES: u64 = 2 << 30;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("Не удалось записать файл или таблицу")]
+    Write(#[source] std::io::Error),
+    #[error("Некорректный JSON или тип поля проекта (строка {}, столбец {})", .0.line(), .0.column())]
+    ProjectJson(#[from] serde_json::Error),
+    #[error("Неверный тип поля в настройках проекта")]
+    SettingType(#[source] serde_json::Error),
+    #[error("{0}")]
+    Values(&'static str),
+    #[error("Некорректное значение оси: {0}")]
+    AxisValue(String),
     #[error("Точки не задают невырожденную систему осей")]
     InvalidFrame,
     #[error("Область поиска должна быть выпуклым четырёхугольником с пикселями изображения")]

@@ -60,16 +60,11 @@ struct Calibration {
 }
 
 impl Truth {
-    /// Axes from the marks shifted by up to `jitter` px, and the search area the
-    /// window would build from those marks: the same rectangle in axis units.
-    pub(crate) fn placement(
-        &self,
-        name: &Path,
-        jitter: f64,
-        grow: f64,
-    ) -> Result<(unplot::Frame, [Point; 4])> {
+    fn marks(&self) -> [Point; 3] {
         let c = &self.calibration;
-        let marks = [c.origin.px, c.x_max.px, c.y_max.px];
+        [c.origin.px, c.x_max.px, c.y_max.px]
+    }
+    pub(super) fn shifted_marks(&self, name: &Path, jitter: f64) -> Result<[Point; 3]> {
         let name = name.file_name().context("У эталона нет имени файла")?;
         // FNV-1a of the basename, followed by six reproducible uniform offsets.
         let mut state = name
@@ -86,7 +81,53 @@ impl Truth {
                 v + jitter * (2. * ((state >> 11) as f64 / (1_u64 << 53) as f64) - 1.)
             })
         };
-        let moved = marks.map(&mut shift);
+        Ok(self.marks().map(&mut shift))
+    }
+    pub(super) fn project(&self) -> Result<(unplot::Project, [f64; 4])> {
+        use unplot::{AxisInput, Scale, ValueFormat};
+        let c = &self.calibration;
+        let values = [c.origin.x, c.origin.y, c.x_max.x, c.y_max.y]
+            .map(|v| v.expect("validated marks have axis values"));
+        let axis = |axis: &Axis, a: f64, b: f64| -> Result<AxisInput> {
+            let format = match axis.format.as_str() {
+                "number" => ValueFormat::Number,
+                "time" => ValueFormat::Time,
+                "datetime" => ValueFormat::DateTime,
+                _ => anyhow::bail!("Неизвестный формат оси"),
+            };
+            Ok(AxisInput {
+                values: [format.text(a, 0.)?, format.text(b, 0.)?],
+                scale: if axis.scale == "log" {
+                    Scale::Log
+                } else {
+                    Scale::Linear
+                },
+            })
+        };
+        Ok((
+            unplot::Project {
+                format: 1,
+                image: self.image.clone(),
+                points: self.marks(),
+                x: axis(&c.x_axis, values[0], values[2])?,
+                y: axis(&c.y_axis, values[1], values[3])?,
+                area: Some(self.area),
+                preset: Default::default(),
+                settings: Default::default(),
+            },
+            values,
+        ))
+    }
+    /// Axes from the marks shifted by up to `jitter` px, and the search area the
+    /// window would build from those marks: the same rectangle in axis units.
+    pub(crate) fn placement(
+        &self,
+        name: &Path,
+        jitter: f64,
+        grow: f64,
+    ) -> Result<(unplot::Frame, [Point; 4])> {
+        let marks = self.marks();
+        let moved = self.shifted_marks(name, jitter)?;
         let frame = unplot::Frame::new(moved[0], moved[1], moved[2])?;
         if jitter == 0. && grow == 0. {
             return Ok((frame, self.area));

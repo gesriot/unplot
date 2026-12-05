@@ -206,6 +206,11 @@ fn simplify_risers(part: &mut Vec<Point>, drift: f64) {
     part.truncate(used);
 }
 
+pub(crate) struct StrokePart {
+    pub(crate) points: Vec<Point>,
+    pub(crate) band: Vec<[f64; 3]>,
+}
+
 pub(crate) fn polylines(
     selected: &[Option<Run>],
     first: i64,
@@ -213,7 +218,7 @@ pub(crate) fn polylines(
     width: f64,
     sample: impl Fn(i64, i64) -> f32,
     drift: f64,
-) -> Vec<Vec<Point>> {
+) -> Vec<StrokePart> {
     let section = |s, t| transverse(s, t, width.ceil() as i64, &sample);
     let mut parts = Vec::new();
     let mut offset = first;
@@ -466,7 +471,19 @@ pub(crate) fn polylines(
                 crate::limbs::order(&mut part, drift);
             }
             simplify_risers(&mut part, drift);
-            parts.push(part.into_iter().map(|p| frame.to_pixel(p)).collect());
+            let band = runs
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let mid = (r.hi + r.lo) / 2.;
+                    let half = ((r.hi - r.lo - width) / 2.).max(0.);
+                    [(offset + i as i64) as f64, mid - half, mid + half]
+                })
+                .collect();
+            parts.push(StrokePart {
+                points: part.into_iter().map(|p| frame.to_pixel(p)).collect(),
+                band,
+            });
         }
         offset += group.len() as i64;
     }

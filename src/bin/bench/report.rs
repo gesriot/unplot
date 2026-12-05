@@ -57,11 +57,16 @@ fn overlay(case: &Case, out: &Path) -> Result<()> {
             [0, 150, 255],
         );
     }
-    for (parts, color) in [
-        (&truth.curve, [0, 190, 0]),
-        (&case.overlay_parts, [220, 0, 200]),
+    let upper = if case.mode == unplot::OutputMode::Envelope {
+        [0, 125, 195]
+    } else {
+        [220, 0, 200]
+    };
+    for (parts, colors) in [
+        (&truth.curve, [[0, 190, 0]; 2]),
+        (&case.overlay_parts, [[220, 0, 200], upper]),
     ] {
-        for part in parts {
+        for (part, color) in parts.iter().zip(colors.into_iter().cycle()) {
             for pair in part.windows(2) {
                 line(&mut image, pair[0], pair[1], color);
             }

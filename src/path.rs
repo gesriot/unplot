@@ -1,4 +1,4 @@
-use crate::{TraceParams, profile::Run};
+use crate::{TraceParams, profile::Run, vertical::StrokePart};
 
 const COMB_RUNS: usize = 5; // Repeated neighboring fragments can confirm a common vertical.
 const MIN_ELONGATION: f64 = 5.; // A dash needs a distinct major axis for projecting its ends.
@@ -263,7 +263,7 @@ impl Repairs {
 
     pub(crate) fn marked(
         &self,
-        parts: &[Vec<Point>],
+        parts: &[StrokePart],
         frame: &crate::Frame,
         first: i64,
     ) -> Vec<[Point; 2]> {
@@ -271,7 +271,7 @@ impl Repairs {
         if self.columns.iter().all(|c| c.is_empty()) {
             return fills;
         }
-        for e in parts.iter().flat_map(|p| p.windows(2)) {
+        for e in parts.iter().flat_map(|p| p.points.windows(2)) {
             let [a, b] = [frame.to_axes(e[0]), frame.to_axes(e[1])];
             let col = |s: f64| (s.round() as i64 - first) as usize;
             let lo = col(a[0].min(b[0])).min(self.columns.len());
@@ -536,23 +536,24 @@ pub(crate) fn repair(
 
 // Subthreshold endpoints sometimes survive as separate selected portions.
 pub(crate) fn join(
-    parts: Vec<Vec<Point>>,
+    parts: Vec<StrokePart>,
     frame: &crate::Frame,
     limit: f64,
     filled: &mut Vec<[Point; 2]>,
-) -> Vec<Vec<Point>> {
-    let mut joined: Vec<Vec<Point>> = Vec::with_capacity(parts.len());
+) -> Vec<StrokePart> {
+    let mut joined: Vec<StrokePart> = Vec::with_capacity(parts.len());
     for part in parts {
         if let Some(left) = joined.last_mut()
             && limit > 0.
         {
-            let p = *left.last().expect("a traced part contains a vertex");
-            let q = part[0];
+            let p = *left.points.last().expect("a traced part contains a vertex");
+            let q = part.points[0];
             let [a, b] = [frame.to_axes(p), frame.to_axes(q)];
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             if dx >= 0. && dx.hypot(dy) <= limit + 1. {
                 filled.push([p, q]);
-                left.extend(part);
+                left.points.extend(part.points);
+                left.band.extend(part.band);
                 continue;
             }
         }

@@ -11,6 +11,7 @@ pub const DEFAULT_TOLERANCE: f64 = 0.16;
 #[non_exhaustive]
 pub enum OutputMode {
     Columns,
+    Envelope,
     Simplified(f64),
     Steps,
     Auto,
@@ -31,6 +32,8 @@ pub struct Level {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Output {
+    /// Envelope parts are min/max pairs in this frame, at integral column centers.
+    pub column_frame: Option<Frame>,
     /// Resolved mode, including the effective tolerance.
     pub mode: OutputMode,
     pub parts: Vec<Vec<Point>>,
@@ -113,6 +116,30 @@ fn quiet_jump(p: &[Point], i: usize, j: usize, width: f64) -> bool {
     quiet(i, 0) && quiet(j, p.len() - 1)
 }
 
+fn riser_direction(p: &[Point], width: f64) -> (f64, f64) {
+    // Quiet shelf edges reveal how the sampled columns tilt relative to the supplied axes.
+    let mut slopes: Vec<_> = p
+        .windows(2)
+        .filter(|w| w[1][0] - w[0][0] >= 0.5)
+        .map(|w| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]))
+        .filter(|slope| slope.abs() <= 0.02)
+        .collect();
+    let drift = crate::profile::median(&mut slopes).unwrap_or(0.);
+    let mut support = [0.0_f64; 2];
+    for w in p.windows(2) {
+        let dy = (w[1][1] - w[0][1]).abs();
+        for (sum, tilt) in support.iter_mut().zip([0., drift]) {
+            if upright_edge(w[0], w[1], tilt, width) {
+                *sum += dy;
+            }
+        }
+    }
+    (
+        if support[1] > support[0] { drift } else { 0. },
+        support[0].max(support[1]),
+    )
+}
+
 fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame) -> (Output, bool) {
     // Quantization and the pen fringe can move centers on a single plateau.
     let thin = width <= SINGLE_PIXEL_PEN;
@@ -120,6 +147,7 @@ fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame)
     let shoulder = 1. + 2. * width; // A rounded corner can move by a pen diameter on each limb.
     let mut output = Output {
         mode: OutputMode::Steps,
+        column_frame: None,
         parts: Vec::new(),
         levels: Vec::new(),
     };
@@ -127,15 +155,6 @@ fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame)
     let (mut flat, mut horizontal, mut upright, mut rise) = (0., 0., 0., 0.);
     for (part, raw) in parts.iter().enumerate() {
         let p: Vec<_> = raw.iter().map(|&q| frame.to_axes(q)).collect();
-        // Quiet shelf edges reveal how the sampled columns tilt relative to the supplied axes.
-        let mut slopes: Vec<_> = p
-            .windows(2)
-            .filter(|w| w[1][0] - w[0][0] >= 0.5)
-            .map(|w| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]))
-            .filter(|slope| slope.abs() <= 0.02)
-            .collect();
-        let drift = crate::profile::median(&mut slopes).unwrap_or(0.);
-        let mut support = [0.0_f64; 2];
         for w in p.windows(2) {
             let dx = (w[1][0] - w[0][0]).abs();
             let dy = (w[1][1] - w[0][1]).abs();
@@ -144,14 +163,9 @@ fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame)
             }
             horizontal += dx;
             rise += dy;
-            for (sum, tilt) in support.iter_mut().zip([0., drift]) {
-                if upright_edge(w[0], w[1], tilt, width) {
-                    *sum += dy;
-                }
-            }
         }
-        upright += support[0].max(support[1]);
-        let tilt = if support[1] > support[0] { drift } else { 0. };
+        let (tilt, supported) = riser_direction(&p, width);
+        upright += supported;
         let upright_edge = |a, b| upright_edge(a, b, tilt, width);
         let keys = corners(&p, if thin { band / 5. } else { band / 2. }, false);
         let mut bounds: Vec<_> = p.iter().map(|q| (q[0], false)).collect();
@@ -246,10 +260,113 @@ fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame)
     (output, stair)
 }
 
+// Local quadratic least squares on actual column coordinates, including irregular spacing.
+fn fitted_y(points: &[Point], at: Point, radius: f64) -> f64 {
+    let (mut x, mut y) = ([0.; 5], [0.; 3]);
+    for q in points {
+        let u = (q[0] - at[0]) / radius;
+        let mut power = 1.;
+        for (i, moment) in x.iter_mut().enumerate() {
+            *moment += power;
+            if i < y.len() {
+                y[i] += power * (q[1] - at[1]);
+            }
+            power *= u;
+        }
+    }
+    let a = x[2] * x[4] - x[3] * x[3];
+    let b = x[2] * x[3] - x[1] * x[4];
+    let c = x[1] * x[3] - x[2] * x[2];
+    let det = x[0] * a + x[1] * b + x[2] * c;
+    if points.len() < 4 || det <= f64::EPSILON * x[0] * a {
+        at[1]
+    } else {
+        at[1] + (a * y[0] + b * y[1] + c * y[2]) / det
+    }
+}
+
+fn smooth_part(
+    raw: &[Point],
+    axes: &[Point],
+    frame: &Frame,
+    width: f64,
+    window: usize,
+    tol: Option<f64>,
+) -> Vec<Point> {
+    let radius = (window / 2) as f64;
+    let mut out = Vec::new();
+    let mut offset = 0;
+    let (tilt, _) = riser_direction(axes, width);
+    for span in axes.chunk_by(|a, b| b[0] > a[0] && !upright_edge(*a, *b, tilt, width)) {
+        let mut filtered = span.to_vec();
+        for i in 1..span.len().saturating_sub(1) {
+            let q = span[i];
+            let lo = span.partition_point(|p| p[0] < q[0] - radius);
+            let hi = span.partition_point(|p| p[0] <= q[0] + radius);
+            filtered[i][1] = fitted_y(&span[lo..hi], q, radius);
+        }
+        let pixel = |i: usize| {
+            if filtered[i] == span[i] {
+                raw[offset + i]
+            } else {
+                frame.to_pixel(filtered[i])
+            }
+        };
+        if let Some(tol) = tol {
+            out.extend(corners(&filtered, tol, true).into_iter().map(pixel));
+        } else {
+            out.extend((0..span.len()).map(pixel));
+        }
+        offset += span.len();
+    }
+    out
+}
+
 impl Trace {
     /// Represent this path in the selected output mode.
     pub fn output(&self, frame: &Frame, mode: OutputMode) -> Result<Output, Error> {
-        build_output(&self.parts, &self.filled, self.width, frame, mode)
+        self.output_smoothed(frame, mode, 0)
+    }
+
+    /// Apply a quadratic filter to columns before optional simplification.
+    pub fn output_smoothed(
+        &self,
+        frame: &Frame,
+        mode: OutputMode,
+        window: usize,
+    ) -> Result<Output, Error> {
+        if mode == OutputMode::Envelope {
+            validate_window(window)?;
+            let mut parts = Vec::with_capacity(self.bands.len() * 2);
+            for band in &self.bands {
+                for edge in [1, 2] {
+                    let mut line = Vec::with_capacity(band.len());
+                    for (i, q) in band.iter().enumerate() {
+                        if i > 0 {
+                            let prev = band[i - 1];
+                            for x in prev[0] as i64 + 1..q[0] as i64 {
+                                let u = (x as f64 - prev[0]) / (q[0] - prev[0]);
+                                line.push(
+                                    self.lattice.to_pixel([
+                                        x as f64,
+                                        prev[edge] + u * (q[edge] - prev[edge]),
+                                    ]),
+                                );
+                            }
+                        }
+                        line.push(self.lattice.to_pixel([q[0], q[edge]]));
+                    }
+                    parts.push(line);
+                }
+            }
+            return Ok(Output {
+                mode,
+                parts,
+                levels: Vec::new(),
+                column_frame: Some(self.lattice),
+            });
+        }
+        build_output_smoothed(&self.parts, &self.filled, self.width, frame, mode, window)
     }
 }
 
@@ -259,8 +376,31 @@ pub fn build_output(
     filled: &[[Point; 2]],
     width: f64,
     frame: &Frame,
-    mut mode: OutputMode,
+    mode: OutputMode,
 ) -> Result<Output, Error> {
+    build_output_smoothed(parts, filled, width, frame, mode, 0)
+}
+
+fn validate_window(window: usize) -> Result<(), Error> {
+    if window != 0 && (window < 3 || window.is_multiple_of(2)) {
+        return Err(Error::InvalidSmoothWindow);
+    }
+    Ok(())
+}
+
+/// Represent a polyline with optional quadratic smoothing. Ink bounds require a trace.
+pub fn build_output_smoothed(
+    parts: &[Vec<Point>],
+    filled: &[[Point; 2]],
+    width: f64,
+    frame: &Frame,
+    mut mode: OutputMode,
+    window: usize,
+) -> Result<Output, Error> {
+    validate_window(window)?;
+    if mode == OutputMode::Envelope {
+        return Err(Error::MissingStrokeProfiles);
+    }
     if matches!(mode, OutputMode::Auto | OutputMode::Steps) {
         let (result, stair) = steps(parts, filled, width, frame);
         if stair || mode == OutputMode::Steps {
@@ -268,22 +408,29 @@ pub fn build_output(
         }
         mode = OutputMode::Simplified(DEFAULT_TOLERANCE);
     }
-    let parts = if let OutputMode::Simplified(tol) = mode {
-        if !tol.is_finite() || tol < 0. {
+    let tol = match mode {
+        OutputMode::Simplified(v) if !v.is_finite() || v < 0. => {
             return Err(Error::InvalidOutputTolerance);
         }
+        OutputMode::Simplified(v) => Some(v),
+        _ => None,
+    };
+    let parts = if window > 0 || tol.is_some() {
         parts
             .iter()
             .map(|p| {
                 let axes: Vec<_> = p.iter().map(|&q| frame.to_axes(q)).collect();
-                let keys = corners(&axes, tol, true);
-                keys.into_iter().map(|i| p[i]).collect()
+                if let Some(v) = tol.filter(|_| window == 0) {
+                    return corners(&axes, v, true).into_iter().map(|i| p[i]).collect();
+                }
+                smooth_part(p, &axes, frame, width, window, tol)
             })
             .collect()
     } else {
         parts.to_vec()
     };
     Ok(Output {
+        column_frame: None,
         mode,
         parts,
         levels: Vec::new(),
@@ -297,6 +444,8 @@ mod tests {
 
     fn path(points: Vec<Point>, frame: &Frame) -> Trace {
         Trace {
+            bands: Vec::new(),
+            lattice: *frame,
             parts: vec![points.into_iter().map(|p| frame.to_pixel(p)).collect()],
             filled: Vec::new(),
             width: 1.,
@@ -311,6 +460,79 @@ mod tests {
             [4. + angle.cos(), 7. + angle.sin()],
             [4. - angle.sin(), 7. + angle.cos()],
         )?)
+    }
+
+    #[test]
+    fn quadratic_filter_preserves_polynomials_risers_and_endpoints() -> Result<()> {
+        let f = axes(0.13)?;
+        let mut p: Vec<_> = (0..=20)
+            .map(|i| {
+                let x = f64::from(i) + 0.12 * f64::from(i % 3);
+                [x, 0.04 * x * x - 0.2 * x + 7.]
+            })
+            .collect();
+        let end = *p.last().expect("one sample per column");
+        p.push([end[0] + 0.48, end[1] + 18.]);
+        p.extend((1..20).map(|i| [end[0] + 0.48 + f64::from(i), end[1] + 18.]));
+        let t = path(p, &f);
+        let o = t.output_smoothed(&f, OutputMode::Columns, 9)?;
+        for (a, b) in o.parts[0].iter().zip(&t.parts[0]) {
+            assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1e-10);
+        }
+        for mode in [OutputMode::Columns, OutputMode::Simplified(0.6)] {
+            let o = t.output_smoothed(&f, mode, 9)?;
+            for i in [0, 20, 21, t.parts[0].len() - 1] {
+                assert!(o.parts[0].contains(&t.parts[0][i]));
+            }
+        }
+        assert!(t.output_smoothed(&f, OutputMode::Columns, 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tilted_riser_is_anchored_in_a_smoothed_simplification() -> Result<()> {
+        let f = axes(0.)?;
+        let mut p: Vec<_> = (0..=20)
+            .map(|i| [f64::from(i), -0.015 * f64::from(i)])
+            .collect();
+        let end = p[20];
+        p.push([end[0] + 1.5, end[1] + 100.]);
+        let top = p[21];
+        p.extend((1..20).map(|i| [top[0] + f64::from(i), top[1] - 0.015 * f64::from(i)]));
+        let t = path(p, &f);
+        let out = t.output_smoothed(&f, OutputMode::Simplified(0.16), 9)?;
+        assert!(out.parts[0].windows(2).any(|w| w == &t.parts[0][20..22]));
+        Ok(())
+    }
+
+    #[test]
+    fn nine_column_filter_halves_noise_on_a_sine() -> Result<()> {
+        let f = axes(0.)?;
+        let sine = |x: f64| 5. * (x / 13.).sin();
+        let t = path(
+            (0..121)
+                .map(|i| {
+                    let x = f64::from(i);
+                    [x, sine(x) + 0.8 * (x * 2.1).sin()]
+                })
+                .collect(),
+            &f,
+        );
+        let error = |points: &[Point]| {
+            (points
+                .iter()
+                .map(|&q| {
+                    let [x, y] = f.to_axes(q);
+                    (y - sine(x)).powi(2)
+                })
+                .sum::<f64>()
+                / points.len() as f64)
+                .sqrt()
+        };
+        let smooth = t.output_smoothed(&f, OutputMode::Columns, 9)?;
+        let (before, after) = (error(&t.parts[0]), error(&smooth.parts[0]));
+        assert!(after <= 0.5 * before, "{before} → {after}");
+        Ok(())
     }
 
     #[test]

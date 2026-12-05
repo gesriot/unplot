@@ -1,6 +1,8 @@
+mod envelope;
 mod metrics;
 mod output;
 mod report;
+mod settings;
 mod transitions;
 mod truth;
 
@@ -49,6 +51,7 @@ struct Case {
     pen: f64,
     length: f64,
     levels: output::LevelStats,
+    band: envelope::BandStats,
     overlay_levels: Vec<[truth::Point; 2]>,
     part_count: usize,
     reference_parts: usize,
@@ -80,7 +83,7 @@ struct Options {
     jitter: f64,
     grow: f64,
     overlays: bool,
-    output: unplot::OutputMode,
+    settings: unplot::Settings,
 }
 
 fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
@@ -94,35 +97,50 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
     );
     let (frame, area) = truth.placement(&path, options.jitter, options.grow)?;
     let start = Instant::now();
-    let (raw, used_color, filled, pen, quality) = match options.algorithm {
+    let mut settings = options.settings;
+    if matches!(options.color, Color::Truth) {
+        settings.params.line_color = Some(truth.line.color);
+    }
+    let (output, raw, used_color, filled, pen, quality) = match options.algorithm {
         Algorithm::Trace => {
-            let params = unplot::TraceParams {
-                line_color: match options.color {
-                    Color::Truth => Some(truth.line.color),
-                    Color::Auto => None,
-                },
-                ..Default::default()
-            };
-            let traced = unplot::trace(&image, &frame, &area, &params)?;
+            let t = settings.trace(&image, &frame, &area)?;
             (
-                traced.parts,
-                traced.line_color,
-                traced.filled,
-                traced.width,
-                Some(traced.quality),
+                settings.output(&t, &frame)?,
+                t.parts,
+                t.line_color,
+                t.filled,
+                t.width,
+                Some(t.quality),
             )
         }
-        Algorithm::Baseline => (
-            unplot::trace_baseline(&image, &area, truth.line.color),
-            truth.line.color,
-            Vec::new(),
-            1.,
-            None,
-        ),
+        Algorithm::Baseline => {
+            let raw = unplot::trace_baseline(&image, &area, truth.line.color);
+            let out = unplot::build_output_smoothed(
+                &raw,
+                &[],
+                1.,
+                &frame,
+                settings.output,
+                settings.smooth_window,
+            )?;
+            (out, raw, truth.line.color, Vec::new(), 1., None)
+        }
     };
-    let output = unplot::build_output(&raw, &filled, pen, &frame, options.output)?;
-    let found = output.parts;
     let ms = start.elapsed().as_secs_f64() * 1000.;
+    let band = if output.mode == unplot::OutputMode::Envelope
+        && matches!(truth.family.as_str(), "noisy" | "smooth")
+    {
+        envelope::measure(
+            &output,
+            &frame,
+            &truth.curve,
+            truth.tolerance,
+            truth.line.width,
+        )
+    } else {
+        Default::default()
+    };
+    let found = output.parts;
     let metrics = measure(
         &found,
         &truth.curve,
@@ -132,7 +150,7 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
     );
     let (exact, _) = truth.placement(&path, 0., 0.)?;
     let levels = if matches!(
-        options.output,
+        options.settings.output,
         unplot::OutputMode::Steps | unplot::OutputMode::Auto
     ) && (real || truth.family == "step")
     {
@@ -196,7 +214,8 @@ fn run_case(path: PathBuf, real: bool, options: Options) -> Result<Case> {
         width: truth.line.width,
         color: truth.line.color,
         used_color,
-        part_count: found.len(),
+        part_count: raw.len(),
+        band,
         area,
         overlay_parts: if options.overlays && !real {
             found
@@ -488,8 +507,10 @@ fn run() -> Result<()> {
         jitter: 0.,
         grow: 0.,
         overlays: false,
-        output: unplot::OutputMode::Columns,
+        settings: unplot::Settings::default(),
     };
+    let mut preset = None;
+    let mut overrides = Vec::new();
     let mut worst = 20;
     let mut overlay = None;
     let mut args = env::args_os().skip(1);
@@ -508,7 +529,27 @@ fn run() -> Result<()> {
             let value = args
                 .next()
                 .context("После --output укажите вид результата")?;
-            options.output = output::parse(&value.to_string_lossy())?;
+            overrides.push(("output".to_owned(), value.to_string_lossy().into_owned()));
+        } else if arg == "--preset" {
+            let value = args.next().context("После --preset укажите имя")?;
+            preset = Some(settings::parse(&value.to_string_lossy())?);
+        } else if arg == "--smooth" {
+            let value = args
+                .next()
+                .context("После --smooth укажите окно в столбцах")?;
+            overrides.push((
+                "smooth_window".to_owned(),
+                value.to_string_lossy().into_owned(),
+            ));
+        } else if arg == "--set" {
+            let value = args
+                .next()
+                .context("После --set укажите параметр=значение")?;
+            let value = value.to_string_lossy();
+            let (k, v) = value
+                .split_once('=')
+                .context("Ожидалось параметр=значение")?;
+            overrides.push((k.to_owned(), v.to_owned()));
         } else if arg == "--algo" {
             let name = args
                 .next()
@@ -557,7 +598,7 @@ fn run() -> Result<()> {
             }
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--compare ФАЙЛ.csv] [--output columns|simplified[=PX]|steps|auto] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
+                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--compare ФАЙЛ.csv] [--preset auto|smooth|steps|noisy|dashed|scan] [--set параметр=значение] [--output columns|simplified[=PX]|steps|envelope|auto] [--smooth N] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
@@ -569,6 +610,14 @@ fn run() -> Result<()> {
     if folders.is_empty() {
         folders.push("bench/data".into());
     }
+    if let Some(preset) = preset {
+        options.settings = preset.settings();
+    } else {
+        options.settings.output = unplot::OutputMode::Columns;
+    }
+    for (key, value) in overrides {
+        settings::set(&mut options.settings, &key, &value)?;
+    }
     options.overlays = overlay.is_some() && worst > 0;
     let mut cases = Vec::new();
     for folder in folders {
@@ -579,7 +628,13 @@ fn run() -> Result<()> {
         .unwrap_or_else(|| "bench/real".into());
     read_folder(&real, true, options, &mut cases)?;
     table(&cases);
-    output::tables(&cases, options.output);
+    if options.settings.output == unplot::OutputMode::Envelope {
+        envelope::table(&cases);
+    }
+    output::tables(&cases, options.settings.output);
+    if let Some(preset) = preset {
+        settings::table(&cases, preset);
+    }
     if let Some(path) = compare {
         report::compare(&cases, &path)
             .with_context(|| format!("Не удалось сравнить с {}", path.display()))?;

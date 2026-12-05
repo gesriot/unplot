@@ -7,10 +7,9 @@ use crate::{
     region::{Region, extent, span},
 };
 
-const SPECK_RADIUS: f64 = 5.; // Isolated components confined to a few pixels can be specks.
 const PEN_CORE: f32 = 0.78; // Strong short profiles estimate the pen independently of faint fringes.
 const AXIS_SNAP_DEGREES: f64 = 0.5; // Shallow calibration tilt still admits sampling on source columns.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TraceParams {
     /// Optional nominal or sampled stroke color in 8-bit sRGB.
     pub line_color: Option<[u8; 3]>,
@@ -51,6 +50,8 @@ impl Default for TraceParams {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Trace {
+    pub(crate) lattice: Frame,
+    pub(crate) bands: Vec<Vec<[f64; 3]>>,
     /// Separate polylines, in the original image's pixel coordinates.
     pub parts: Vec<Vec<[f64; 2]>>,
     /// Reconstructed edges, in the same pixel coordinates as the polylines.
@@ -90,12 +91,31 @@ pub fn trace(
     area: &[[f64; 2]; 4],
     params: &TraceParams,
 ) -> Result<Trace, Error> {
+    crate::Settings {
+        params: *params,
+        ..Default::default()
+    }
+    .trace(image, frame, area)
+}
+
+pub(crate) fn trace_with(
+    image: &RgbImage,
+    frame: &Frame,
+    area: &[[f64; 2]; 4],
+    settings: &crate::Settings,
+) -> Result<Trace, Error> {
+    let params = &settings.params;
     if !(params.color_tolerance.is_finite()
         && params.color_tolerance > 0.
+        && settings.line_width.is_none_or(|w| {
+            w > 0. && w <= f64::from(image.width()).hypot(f64::from(image.height()))
+        })
+        && settings.end_gap_px.is_none_or(|v| v.is_finite() && v >= 0.)
         && params.weak_threshold > 0.
         && params.weak_threshold <= params.strong_threshold
         && params.strong_threshold <= 1.
         && [
+            settings.speck_radius,
             params.jump_penalty,
             params.gap_penalty,
             params.gap_open,
@@ -126,7 +146,8 @@ pub fn trace(
     if guides.spines.restore_level(contrast) {
         ink = stroke(&region, &lattice, &guides, params, false);
     }
-    let follow = |(color, peak)| trace_color(&region, &guides, area, lattice, color, peak, params);
+    let follow =
+        |(color, peak)| trace_color(&region, &guides, area, lattice, color, peak, settings);
     let primary = ink.map(follow).filter(|t| !t.parts.is_empty());
     let mostly_filled = |t: &Trace| {
         let q = t.quality;
@@ -149,6 +170,8 @@ pub fn trace(
     }
     Ok(primary.unwrap_or_else(|| Trace {
         parts: Vec::new(),
+        lattice,
+        bands: Vec::new(),
         filled: Vec::new(),
         background,
         line_color: params
@@ -166,8 +189,9 @@ fn trace_color(
     lattice: Frame,
     line_color: [u8; 3],
     peak: f32,
-    params: &TraceParams,
+    settings: &crate::Settings,
 ) -> Trace {
+    let params = &settings.params;
     let background = region.background;
     let direct = lattice.u[1] == 0.;
     let origin = [region.xs.start, region.ys.start];
@@ -231,7 +255,9 @@ fn trace_color(
             short.push(r.mass / 1_f64.hypot(slope));
         }
     }
-    let pen = crate::profile::median(&mut short).unwrap_or(1.).max(1.);
+    let pen = settings
+        .line_width
+        .unwrap_or_else(|| crate::profile::median(&mut short).unwrap_or(1.).max(1.));
     let limit = params.max_gap_px.min(pen * params.max_gap_widths);
     // Only a ruling that reaches half the stroke contrast across the plot
     // can supply strong fragments along its whole length.
@@ -259,7 +285,9 @@ fn trace_color(
         costs.gap_open /= 2.; // Repeated interruptions reduce the cost of opening a gap.
     }
     let selected = path::viterbi(&columns, &costs, peak);
-    let width = line_width(&selected, first, sample, params);
+    let width = settings
+        .line_width
+        .unwrap_or_else(|| line_width(&selected, first, sample, params));
     let mut parts = crate::vertical::polylines(
         &selected,
         first,
@@ -269,15 +297,26 @@ fn trace_color(
         guides.frame.v[0] * lattice.u[0] + guides.frame.v[1] * lattice.u[1],
     );
     // A component confined to a few pixels can be a speck beside the curve.
-    if parts.len() > 1 {
+    if parts.len() > 1 && settings.speck_radius > 0. {
         parts.retain(|p| {
-            p.iter()
-                .any(|q| (q[0] - p[0][0]).hypot(q[1] - p[0][1]) > SPECK_RADIUS)
+            p.points.iter().any(|q| {
+                (q[0] - p.points[0][0]).hypot(q[1] - p.points[0][1]) > settings.speck_radius
+            })
         });
     }
     let mut filled = repairs.marked(&parts, &lattice, first);
-    let parts = path::join(parts, &lattice, limit, &mut filled);
+    let (parts, bands): (Vec<_>, Vec<_>) = path::join(
+        parts,
+        &lattice,
+        settings.end_gap_px.unwrap_or(limit),
+        &mut filled,
+    )
+    .into_iter()
+    .map(|p| (p.points, p.band))
+    .unzip();
     Trace {
+        lattice,
+        bands,
         quality: crate::quality::measure(&mask, first, &lattice, &parts, &filled),
         filled,
         parts,

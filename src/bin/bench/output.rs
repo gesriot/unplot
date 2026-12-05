@@ -9,6 +9,7 @@ use unplot::{DEFAULT_TOLERANCE, Frame, Level, OutputMode};
 
 pub(super) fn parse(s: &str) -> Result<OutputMode> {
     Ok(match s {
+        "envelope" => OutputMode::Envelope,
         "columns" => OutputMode::Columns,
         "steps" => OutputMode::Steps,
         "auto" => OutputMode::Auto,
@@ -29,6 +30,7 @@ pub(super) fn parse(s: &str) -> Result<OutputMode> {
 
 pub(super) fn name(mode: OutputMode) -> &'static str {
     match mode {
+        OutputMode::Envelope => "Огибающая",
         OutputMode::Columns => "Столбцы",
         OutputMode::Steps => "Ступени",
         OutputMode::Simplified(_) => "Упрощение",

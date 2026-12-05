@@ -33,6 +33,7 @@ pub(super) fn name(mode: OutputMode) -> &'static str {
         OutputMode::Steps => "Ступени",
         OutputMode::Simplified(_) => "Упрощение",
         OutputMode::Auto => "Авто",
+        _ => "Другой вид",
     }
 }
 
@@ -59,6 +60,12 @@ fn plateaus(truth: &Truth, frame: &Frame) -> Vec<[f64; 3]> {
                     continue;
                 }
                 span.get_or_insert([a[0], b[0], a[1]])[1] = b[0];
+            } else if span.is_some()
+                && (a[0] - b[0]).abs() < 1e-9
+                && (a[1] - b[1]).abs() <= 2. * truth.tolerance
+            {
+                // The reference cannot separate plateaus closer than its own tolerance.
+                continue;
             } else if let Some(p) = span.take() {
                 refs.push(p);
             }

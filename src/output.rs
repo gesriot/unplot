@@ -2,11 +2,13 @@ use crate::{Error, Frame, Trace};
 use rstar::{PointDistance, RTree, primitives::Line};
 
 type Point = [f64; 2];
+const SINGLE_PIXEL_PEN: f64 = 1.25; // Includes a small fringe around a one-pixel stroke.
 
 /// Pixel tolerance used for automatic polyline simplification.
 pub const DEFAULT_TOLERANCE: f64 = 0.16;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum OutputMode {
     Columns,
     Simplified(f64),
@@ -87,12 +89,33 @@ fn corners(p: &[Point], tolerance: f64, protect: bool) -> Vec<usize> {
     (0..p.len()).filter(|&i| keep[i]).collect()
 }
 
-fn upright_edge(a: Point, b: Point) -> bool {
-    (a[0] - b[0]).abs() <= 0.2 + 0.004 * (a[1] - b[1]).abs()
+// A riser can wander within the pen footprint, but a sampled slope advances a whole column.
+fn upright_edge(a: Point, b: Point, drift: f64, width: f64) -> bool {
+    ((b[0] - a[0]) + drift * (b[1] - a[1])).abs() <= (0.5 + 0.25 * width).min(0.92)
+}
+
+// A small abrupt change counts only when both sides settle on separate, quiet shelves.
+fn quiet_jump(p: &[Point], i: usize, j: usize, width: f64) -> bool {
+    let dy = (p[i][1] - p[j][1]).abs();
+    if dy < 0.75 || (p[j][0] - p[i][0]).abs() > 2.1 {
+        return false;
+    }
+    let quiet = |a: usize, b: usize| {
+        (1..=a.abs_diff(b))
+            .map(|k| p[if b > a { a + k } else { a - k }])
+            .map(|q| ((q[0] - p[a][0]).abs(), (q[1] - p[a][1]).abs()))
+            .take_while(|&(_, spread)| spread <= (dy * 0.2).min(0.25))
+            .any(|(span, spread)| {
+                span >= 1. + 2. * width
+                    || (width <= SINGLE_PIXEL_PEN && (span - 1.).abs() <= 0.05 && spread <= 0.05)
+            })
+    };
+    quiet(i, 0) && quiet(j, p.len() - 1)
 }
 
 fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame) -> (Output, bool) {
     // Quantization and the pen fringe can move centers on a single plateau.
+    let thin = width <= SINGLE_PIXEL_PEN;
     let band = 0.45 + 0.12 * width;
     let shoulder = 1. + 2. * width; // A rounded corner can move by a pen diameter on each limb.
     let mut output = Output {
@@ -104,9 +127,15 @@ fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame)
     let (mut flat, mut horizontal, mut upright, mut rise) = (0., 0., 0., 0.);
     for (part, raw) in parts.iter().enumerate() {
         let p: Vec<_> = raw.iter().map(|&q| frame.to_axes(q)).collect();
-        let keys = corners(&p, band / 2., false);
-        let mut out = Vec::new();
-        let mut cursor = 0;
+        // Quiet shelf edges reveal how the sampled columns tilt relative to the supplied axes.
+        let mut slopes: Vec<_> = p
+            .windows(2)
+            .filter(|w| w[1][0] - w[0][0] >= 0.5)
+            .map(|w| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]))
+            .filter(|slope| slope.abs() <= 0.02)
+            .collect();
+        let drift = crate::profile::median(&mut slopes).unwrap_or(0.);
+        let mut support = [0.0_f64; 2];
         for w in p.windows(2) {
             let dx = (w[1][0] - w[0][0]).abs();
             let dy = (w[1][1] - w[0][1]).abs();
@@ -115,19 +144,38 @@ fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame)
             }
             horizontal += dx;
             rise += dy;
-            if upright_edge(w[0], w[1]) {
-                upright += dy;
+            for (sum, tilt) in support.iter_mut().zip([0., drift]) {
+                if upright_edge(w[0], w[1], tilt, width) {
+                    *sum += dy;
+                }
             }
         }
-        // A resolved vertical separates shelves even inside the rounded-corner allowance.
-        for shelf in keys.chunk_by(|&i, &j| {
+        upright += support[0].max(support[1]);
+        let tilt = if support[1] > support[0] { drift } else { 0. };
+        let upright_edge = |a, b| upright_edge(a, b, tilt, width);
+        let keys = corners(&p, if thin { band / 5. } else { band / 2. }, false);
+        let mut bounds: Vec<_> = p.iter().map(|q| (q[0], false)).collect();
+        for pair in keys.windows(2) {
+            let (i, j) = (pair[0], pair[1]);
             let dy = (p[j][1] - p[i][1]).abs();
-            dy <= shoulder && (dy < (2. * width).max(3.) || !upright_edge(p[i], p[j]))
-        }) {
+            let vertical = upright_edge(p[i], p[j]);
+            let small = dy <= shoulder && quiet_jump(&p, i, j, width);
+            // A thin jump between column centers lies halfway between its two settled sides.
+            if small && thin && !vertical {
+                let middle = (p[i][0] + p[j][0]) / 2.;
+                (bounds[i].0, bounds[j].0) = (middle, middle);
+            }
+            bounds[j].1 = small || dy > shoulder || vertical && dy >= (2. * width).max(3.);
+        }
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        for shelf in keys.chunk_by(|_, &j| !bounds[j].1) {
             let [a, .., b] = *shelf else { continue };
-            let (start, end) = (p[a][0], p[b][0]);
+            let (start, end) = (bounds[a].0, bounds[b].0);
             let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut sum, mut count) = (0., 0_u64);
+            let before = a > 0 && start == p[a][0] && !upright_edge(p[a - 1], p[a]);
+            let after = b + 1 < p.len() && end == p[b][0] && !upright_edge(p[b], p[b + 1]);
             let low_s = start + if a == 0 { 0. } else { width };
             let stop = end - if b + 1 == p.len() { 0. } else { width };
             let first = if low_s.ceil() > stop {
@@ -135,13 +183,23 @@ fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame)
             } else {
                 low_s.ceil()
             };
-            let mut columns = (0..=(stop - first).floor() as i64)
+            // When both pen margins meet, a measured interior vertex must confirm the short shelf.
+            if low_s > stop {
+                let interior = !before && !after && b > a + 1 && end - start >= width + 1.;
+                if !interior || p[a..=b].iter().any(|q| (q[1] - p[a][1]).abs() > 0.2) {
+                    continue;
+                }
+            }
+            let mut columns = (0..=(stop - first).floor().max(0.) as i64)
                 .map(|i| first + i as f64)
                 .peekable();
             for w in p[a..=b].windows(2).filter(|w| w[1][0] > w[0][0]) {
+                let corner = (a > 0 && !before && w[0][0] < low_s
+                    || b + 1 < p.len() && !after && w[1][0] > stop)
+                    && (w[1][1] - w[0][1]).abs() > band / 2.;
                 while let Some(s) = columns.next_if(|&s| s <= w[1][0]) {
                     let y = w[0][1] + (s - w[0][0]) * (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]);
-                    if !on_fill(&fills, frame.to_pixel([s, y])) {
+                    if s >= w[0][0] && !corner && !on_fill(&fills, frame.to_pixel([s, y])) {
                         low = low.min(y);
                         high = high.max(y);
                         sum += y;
@@ -153,10 +211,12 @@ fn steps(parts: &[Vec<Point>], filled: &[[Point; 2]], width: f64, frame: &Frame)
                 continue;
             }
             let value = sum / count as f64;
-            let before = a > 0 && !upright_edge(p[a - 1], p[a]);
-            let after = b + 1 < p.len() && !upright_edge(p[b], p[b + 1]);
             let fringe = if before || after { band } else { shoulder };
-            if p[a..=b].iter().any(|q| (q[1] - value).abs() > fringe) {
+            if p[a..=b].iter().any(|q| {
+                let corner = a > 0 && !before && (q[0] - start).abs() <= width
+                    || b + 1 < p.len() && !after && (end - q[0]).abs() <= width;
+                (q[1] - value).abs() > if corner { width + 1. } else { fringe }
+            }) {
                 continue;
             }
             output.levels.push(Level {
@@ -251,6 +311,196 @@ mod tests {
             [4. + angle.cos(), 7. + angle.sin()],
             [4. - angle.sin(), 7. + angle.cos()],
         )?)
+    }
+
+    #[test]
+    fn offset_riser_with_a_rounded_corner_retains_both_levels() -> Result<()> {
+        let f = axes(0.)?;
+        let mut p: Vec<_> = (0..10).map(|x| [x as f64, 8.]).collect();
+        p.extend([[9.8, 6.9], [10.4, 8.], [10.88, 46.]]);
+        p.extend((12..22).map(|x| [x as f64, 46.]));
+        for phase in [0., 0.6] {
+            let t = path(p.iter().map(|q| [q[0] + phase, q[1]]).collect(), &f);
+            let out = t.output(&f, OutputMode::Auto)?;
+            assert_eq!(out.mode, OutputMode::Steps);
+            assert_eq!(out.levels.len(), 2);
+            for (l, (start, end, y)) in out.levels.iter().zip([(0., 10.4, 8.), (10.88, 21., 46.)]) {
+                assert!(
+                    (l.start - start - phase).abs() < 1e-8 && (l.end - end - phase).abs() < 1e-8
+                );
+                assert!((l.value - y).abs() < 1e-8, "{l:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn long_risers_use_the_direction_measured_on_horizontal_shelves() -> Result<()> {
+        let exact = axes(0.)?;
+        let t = path(
+            vec![[0., 4.], [20., 4.], [20.48, 160.], [40., 160.]],
+            &exact,
+        );
+        assert_eq!(
+            t.output(&axes(0.012)?, OutputMode::Auto)?.mode,
+            OutputMode::Steps
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn steep_ramps_still_advance_by_a_full_column() -> Result<()> {
+        let f = axes(0.)?;
+        let mut p = vec![[0., 0.], [25., 0.]];
+        p.extend((1..=8).map(|i| [25. + f64::from(i), 5. * f64::from(i)]));
+        p.push([60., 40.]);
+        let t = path(p, &f);
+        assert!(matches!(
+            t.output(&f, OutputMode::Auto)?.mode,
+            OutputMode::Simplified(_)
+        ));
+        assert_eq!(t.output(&f, OutputMode::Steps)?.levels.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_one_pixel_jump_separates_quiet_levels_but_drift_does_not() -> Result<()> {
+        let f = axes(0.)?;
+        let t = path(
+            (0..24)
+                .map(|x| [x as f64, if x < 10 { 7. } else { 8. }])
+                .collect(),
+            &f,
+        );
+        let out = t.output(&f, OutputMode::Steps)?;
+        assert_eq!(out.levels.len(), 2);
+        for (l, (x0, x1, y)) in out.levels.iter().zip([(0., 9.5, 7.), (9.5, 23., 8.)]) {
+            assert_eq!((l.start, l.end, l.value), (x0, x1, y));
+        }
+        let drift = path(
+            (0..=40)
+                .map(|x| {
+                    [
+                        x as f64,
+                        7. + 0.015 * f64::from(x) + if x % 2 == 0 { -0.2 } else { 0.2 },
+                    ]
+                })
+                .collect(),
+            &f,
+        );
+        assert_eq!(drift.output(&f, OutputMode::Steps)?.levels.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn successive_small_changes_can_share_a_short_flat_middle() -> Result<()> {
+        let f = axes(0.)?;
+        let t = path(
+            (0..=20)
+                .map(|x| {
+                    [
+                        f64::from(x),
+                        match x {
+                            0..7 => 8.,
+                            7 => 8.5,
+                            8..10 => 9.,
+                            10 => 9.5,
+                            _ => 10.,
+                        },
+                    ]
+                })
+                .collect(),
+            &f,
+        );
+        let out = t.output(&f, OutputMode::Steps)?;
+        assert_eq!(
+            out.levels.iter().map(|l| l.value).collect::<Vec<_>>(),
+            [8., 9., 10.]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_pen_margins_need_an_observed_short_plateau() -> Result<()> {
+        let f = axes(0.)?;
+        for (middle, expected) in [(10., true), (10.5, false)] {
+            let mut t = path(
+                vec![
+                    [0., 0.],
+                    [10., 0.],
+                    [10., 10.],
+                    [12., middle],
+                    [14., 10.],
+                    [14., 40.],
+                    [28., 40.],
+                ],
+                &f,
+            );
+            t.width = 2.5;
+            let out = t.output(&f, OutputMode::Steps)?;
+            assert_eq!(
+                out.levels.iter().any(|l| l.start == 10. && l.end == 14.),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_pixel_blue_stairs_keep_short_shelves_after_tracing() -> Result<()> {
+        use crate::{RgbImage, trace};
+        use image::Rgb;
+        let plain = [(4, 15, 8), (15, 23, 9), (23, 26, 11), (26, 44, 21)];
+        let dense = [
+            (4, 15, 8),
+            (15, 23, 9),
+            (23, 26, 11),
+            (26, 38, 21),
+            (38, 41, 22),
+            (41, 44, 23),
+            (44, 61, 22),
+            (61, 81, 12),
+        ];
+        for (shelves, width, guides) in
+            [(plain.as_slice(), 50, false), (dense.as_slice(), 90, true)]
+        {
+            let mut image = RgbImage::from_pixel(width, 32, Rgb([255; 3]));
+            if guides {
+                for x in 0..image.width() {
+                    image.put_pixel(x, 1, Rgb([40; 3]));
+                    image.put_pixel(x, 30, Rgb([40; 3]));
+                }
+            }
+            let mut last = shelves[0].2;
+            for &(a, b, y) in shelves {
+                for x in a..=b {
+                    image.put_pixel(x, y, Rgb([0, 0, 255]));
+                }
+                for row in last.min(y)..=last.max(y) {
+                    image.put_pixel(a, row, Rgb([0, 0, 255]));
+                }
+                last = y;
+            }
+            let f = Frame::new([0., 0.], [1., 0.], [0., 1.])?;
+            let right = f64::from(width);
+            let t = trace(
+                &image,
+                &f,
+                &[[0., 0.], [right, 0.], [right, 32.], [0., 32.]],
+                &Default::default(),
+            )?;
+            let out = t.output(&f, OutputMode::Steps)?;
+            assert_eq!(out.levels.len(), shelves.len(), "{:?}", out.levels);
+            for (l, &(a, b, y)) in out.levels.iter().zip(shelves) {
+                assert!((l.value - (f64::from(y) + 0.5)).abs() <= 0.1, "{l:?}");
+                assert!(
+                    (l.start - (f64::from(a) + 0.5)).abs() <= 1.
+                        && (l.end - (f64::from(b) + 0.5)).abs() <= 1.,
+                    "{l:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -65,7 +65,7 @@
         <button id="auto-color" disabled>Авто</button>
         <button id="eraser" aria-pressed="false" title="Ластик (E)" disabled>Ластик</button></div>
       <div id="brush-controls" hidden><label for="brush-size">Диаметр кисти, пкс экрана</label>
-        <input id="brush-size" type="number" min="1" max="512" value="24" title="Размер кисти ([ и ])"></div>
+        <input id="brush-size" type="number" min="1" max="512" title="Размер кисти ([ и ])"></div>
       <button id="clear-erase" hidden></button>
       <p id="pick-help" class="hint" hidden>Щёлкните по линии. Esc – отмена.</p>
     </section>
@@ -92,8 +92,8 @@
         <dt>Частей</dt><dd id="parts"></dd><dt>Заполнено разрывов</dt><dd id="fills"></dd>
         <dt id="count-label"></dt><dd id="point-count"></dd>
       </dl>
-      <label><input id="show-trace" type="checkbox" checked> Показать результат (R)</label>
-      <label><input id="comma" type="checkbox" checked> Десятичная запятая</label>
+      <label><input id="show-trace" type="checkbox"> Показать результат (R)</label>
+      <label><input id="comma" type="checkbox"> Десятичная запятая</label>
       <label id="levels-label" hidden><input id="levels" type="checkbox"> Таблица уровней</label>
       <button id="export-csv" disabled>Сохранить CSV…</button>
     </section>

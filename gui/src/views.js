@@ -1,6 +1,6 @@
 "use strict";
 
-let viewMode = "result";
+let viewMode = window.preferences.view;
 const evidence = new Map();
 const viewButtons = document.querySelectorAll("[data-view]");
 
@@ -8,10 +8,12 @@ function clearEvidence() { evidence.clear(); }
 
 function selectView(mode) {
   viewMode = mode;
+  remember("view", mode);
   for (const b of viewButtons) b.setAttribute("aria-pressed", String(b.dataset.view === mode));
   requestEvidence();
   requestOverlay();
 }
+selectView(viewMode);
 for (const button of viewButtons) button.onclick = () => {
   selectView(button.dataset.view);
   canvas.focus({preventScroll:true});
@@ -49,7 +51,8 @@ function drawEvidence() {
 }
 
 let erasing = false, brushStroke = null;
-let brushSize = Number(byId("brush-size").value);
+let brushSize = window.preferences.brushSize;
+byId("brush-size").value = brushSize;
 const strokes = new WeakMap();
 const tile = document.createElement("canvas");
 tile.width = tile.height = 8;
@@ -86,11 +89,13 @@ byId("clear-erase").onclick = () => changeLine("erase", []);
 function resizeBrush(delta) {
   brushSize = Math.max(1, Math.min(512, brushSize + delta * (brushSize < 16 ? 1 : 4)));
   byId("brush-size").value = brushSize;
+  remember("brushSize", brushSize);
   requestOverlay();
 }
 byId("brush-size").oninput = e => {
   if (e.target.validity.valid && e.target.valueAsNumber > 0) {
     brushSize = e.target.valueAsNumber;
+    remember("brushSize", brushSize);
     requestOverlay();
   }
 };

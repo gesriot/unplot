@@ -16,6 +16,18 @@ function send(command) {
   window.ipc.postMessage(JSON.stringify(typeof command === "string" ? {cmd: command} : command));
 }
 
+function remember(key, value) {
+  if (window.preferences[key] === value) return;
+  window.preferences[key] = value;
+  send({cmd: "preferences", settings: window.preferences});
+}
+
+for (const [id, key] of [["comma", "comma"], ["levels", "levels"], ["show-trace", "showTrace"]]) {
+  const box = byId(id);
+  box.checked = key === "comma" ? window.decimalComma : window.preferences[key];
+  box.addEventListener("change", () => remember(key, box.checked));
+}
+
 byId("paste-key").textContent = window.isMac ? "⌘V" : "Ctrl+V";
 byId("wheel-key").textContent = window.isMac ? "⌘" : "Ctrl";
 for (const button of document.querySelectorAll("[data-command]")) {

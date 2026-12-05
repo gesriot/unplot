@@ -3,6 +3,7 @@
 mod axes;
 mod document;
 mod live;
+mod preferences;
 
 use axes::{Axes, Message};
 use document::{Document, name};
@@ -170,11 +171,19 @@ fn run() -> Result<()> {
         use unplot::Preset::*;
         [Auto, Smooth, Steps, Noisy, Dashed, Scan].map(|p| (p, p.settings()))
     };
+    let settings_path = preferences::path();
+    let prefs = settings_path
+        .as_deref()
+        .map(preferences::Preferences::load)
+        .unwrap_or_default();
     let init = format!(
-        "window.isMac = {}; window.presets = Object.fromEntries({}); window.defaultTolerance = {};",
+        "window.isMac = {}; window.presets = Object.fromEntries({}); window.defaultTolerance = {};
+         window.preferences = {}; window.decimalComma = {};",
         cfg!(target_os = "macos"),
         serde_json::to_string(&presets)?,
-        unplot::DEFAULT_TOLERANCE
+        unplot::DEFAULT_TOLERANCE,
+        serde_json::to_string(&prefs)?,
+        prefs.decimal_comma(preferences::decimal_separator().as_deref())
     );
     let webview = builder
         .with_custom_protocol("unplot".into(), move |_, request| {
@@ -266,6 +275,7 @@ fn run() -> Result<()> {
     let mut pending = None;
     let mut loading = false;
     let mut latest = 0u64;
+    let mut preferences_failed = false;
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         let notify = |message| {
@@ -306,6 +316,19 @@ fn run() -> Result<()> {
             }
             Event::UserEvent(Action::Window(Message::Paste)) => {
                 let _ = proxy.send_event(Action::Request(Intent::Load(Source::Clipboard)));
+            }
+            Event::UserEvent(Action::Window(Message::Preferences { settings })) => {
+                let saved = settings_path
+                    .as_deref()
+                    .context("Не найдена папка настроек")
+                    .and_then(|path| settings.save(path));
+                // Every checkbox or brush change saves, so a broken folder is reported once.
+                if let Err(err) = saved
+                    && !preferences_failed
+                {
+                    preferences_failed = true;
+                    error_dialog(&format!("Не удалось сохранить настройки окна: {err}"));
+                }
             }
             Event::UserEvent(Action::Window(Message::Calibrate { revision, draft })) => {
                 let image = document.as_ref().map(|doc| doc.raster.as_ref());

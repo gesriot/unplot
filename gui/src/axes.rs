@@ -11,6 +11,9 @@ pub(crate) enum Message {
     Paste,
     Proceed,
     Cancel,
+    Preferences {
+        settings: crate::preferences::Preferences,
+    },
     Displayed {
         ok: bool,
     },

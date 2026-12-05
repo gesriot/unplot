@@ -49,7 +49,7 @@ logBoxes.forEach((box, i) => {
 });
 
 function blankAxes() {
-  return {points: [null, null, null], values: ["", "", "", ""], scales: ["linear", "linear"], step: 0, area: null, preset: "auto", color: null};
+  return {points: [null, null, null], values: ["", "", "", ""], scales: ["linear", "linear"], step: 0, area: null, preset: "auto", color: null, settings: {}, erase: []};
 }
 
 let model = blankAxes(), entries = [], entry = 0, paused = false;
@@ -69,6 +69,8 @@ function resetAxes(state) {
     Object.assign(model, {points: state.points, values: state.values, scales: state.scales, step: 3});
     model.preset = state.preset;
     model.color = state.color;
+    model.settings = state.settings;
+    model.erase = state.erase;
     if (state.quad) adjustedArea = restoreArea(state.quad);
   }
   checkpoint = adjustedArea ? null : JSON.stringify(model);
@@ -90,6 +92,7 @@ function record(action, amend = false) {
 
 function changeHistory(delta) {
   if (!picture) return;
+  brushStroke = null;
   cancelMarkDrag();
   const next = entry + delta;
   if (!entries[next]) return;
@@ -349,8 +352,10 @@ function drawOverlay() {
   ink.clearRect(0, 0, w, h);
   if (!picture) return;
   const accent = getComputedStyle(overlay).getPropertyValue("--accent-2").trim();
+  drawEvidence();
   drawArea(accent);
   drawTrace();
+  drawErasure();
   const [o, , y] = model.points, n = normal();
   if (n) {
     ink.save();
@@ -393,7 +398,7 @@ function drawOverlay() {
     ink.strokeStyle = accent; ink.lineWidth = 1.5; ink.stroke();
   }
   const focus = moving && cursor ? rawPoint() : p;
-  if (focus && !drag && !spaceDown && (picking || scale < 8) &&
+  if (focus && !erasing && !drag && !spaceDown && (picking || scale < 8) &&
       (picking || moving || (!paused && model.step < 3 && !model.points[model.step]))) drawLoupe(focus, w, h);
 }
 

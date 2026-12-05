@@ -24,6 +24,10 @@ pub(crate) enum Message {
         draft: Option<Draft>,
         area: Option<[[f64; 2]; 4]>,
     },
+    Mask {
+        revision: u64,
+        missed: bool,
+    },
     Pick {
         revision: u64,
         point: [u32; 2],
@@ -48,6 +52,10 @@ pub(crate) enum Message {
 pub(crate) struct Draft {
     #[serde(default)]
     pub(crate) preset: unplot::Preset,
+    #[serde(default)]
+    pub(crate) settings: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub(crate) erase: Vec<unplot::EraseStroke>,
     #[serde(default)]
     pub(crate) color: Option<[u8; 3]>,
     pub(crate) points: [Option<Point>; 3],

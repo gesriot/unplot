@@ -177,7 +177,8 @@ canvas.onpointerdown = event => {
   if (!picture) return;
   if (!(event.button === 1 || (event.button === 0 && spaceDown))) {
     if (event.button === 0) {
-      if (picking) pickAtCursor();
+      if (erasing) startBrush(event);
+      else if (picking) pickAtCursor();
       else markDown(event);
     }
     return;
@@ -193,12 +194,14 @@ canvas.onpointermove = event => {
     pan(cursor.x - drag.x, cursor.y - drag.y);
     drag = cursor;
   } else {
-    markMove();
+    if (brushStroke) extendBrush(event);
+    else markMove();
     coordinates();
   }
 };
-canvas.onpointerup = event => markUp(event);
+canvas.onpointerup = event => { if (brushStroke) finishBrush(event); else markUp(event); };
 canvas.onlostpointercapture = () => {
+  brushStroke = null;
   drag = null;
   cancelMarkDrag();
   requestOverlay();
@@ -213,6 +216,7 @@ function setSpace(down) {
   requestOverlay();
 }
 window.addEventListener("blur", () => {
+  brushStroke = null;
   setSpace(false);
   cancelMarkDrag();
   gestureScale = null;
@@ -220,20 +224,23 @@ window.addEventListener("blur", () => {
 window.addEventListener("keyup", event => { if (event.code === "Space") setSpace(false); });
 window.addEventListener("keydown", event => {
   if (event.isComposing || busy || byId("unsaved").open) return;
-  if (event.key === "Escape" && picture) { event.preventDefault(); if (picking) setPicking(false); else escapeAxes(); return; }
+  if (event.key === "Escape" && picture) { event.preventDefault(); if (erasing) setErasing(false); else if (picking) setPicking(false); else escapeAxes(); return; }
   const modifier = window.isMac ? event.metaKey : event.ctrlKey;
   if (modifier && !event.altKey && event.code === "KeyS") {
     event.preventDefault();
     if (!event.repeat) startSave(event.shiftKey);
     return;
   }
-  if (event.target.matches('input[type="text"]') && !(modifier && event.code === "KeyO")) {
+  if (event.target.matches('input[type="text"],input[type="number"]') && !(modifier && event.code === "KeyO")) {
     // A standalone macOS webview has no Edit menu to invoke the text undo manager.
     if (window.isMac && modifier && !event.altKey && event.code === "KeyZ") {
       event.preventDefault();
       document.execCommand(event.shiftKey ? "redo" : "undo");
     }
     return;
+  }
+  if (picture && modifier && !event.altKey && !event.shiftKey && event.code === "Digit1") {
+    event.preventDefault(); zoom(1); return;
   }
   if (modifier && !event.altKey && !event.shiftKey && event.code === "KeyC") {
     event.preventDefault();
@@ -251,16 +258,22 @@ window.addEventListener("keydown", event => {
     return;
   }
   if (!picture || event.altKey || event.metaKey || event.ctrlKey) return;
-  if (!event.target.matches("select") && ["KeyI", "KeyR"].includes(event.code)) {
+  if (event.target.matches("select")) return;
+  if (["Digit1", "Digit2", "Digit3"].includes(event.code)) {
+    event.preventDefault(); selectView(["result","mask","missed"][Number(event.code.slice(-1))-1]); return;
+  }
+  if (erasing && ["BracketLeft", "BracketRight"].includes(event.code)) {
+    event.preventDefault(); resizeBrush(event.code === "BracketRight" ? 1 : -1); return;
+  }
+  if (["KeyI", "KeyR", "KeyE"].includes(event.code)) {
     event.preventDefault();
-    if (!event.repeat) byId(event.code === "KeyI" ? "pick" : "show-trace").click();
+    if (!event.repeat) byId({KeyI:"pick", KeyR:"show-trace", KeyE:"eraser"}[event.code]).click();
     return;
   }
   switch (event.key) {
     case "+": case "=": zoom(scale * Math.SQRT2); break;
     case "-": case "−": zoom(scale / Math.SQRT2); break;
     case "0": fit(); break;
-    case "1": zoom(1); break;
     case " ":
       if (event.target.closest("button, input")) return;
       setSpace(true); break;

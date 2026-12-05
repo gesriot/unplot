@@ -7,12 +7,14 @@ let pendingTrace = false, waitingTable = null, picking = false, sampledBackgroun
 let traceNote = "";
 
 function resetTrace() {
+  setErasing(false);
   picking = sampledBackground = false;
   waitingTable = null;
 }
 
 function traceChanged() {
   traceRevision++;
+  clearEvidence();
   pendingTrace = model.step === 3;
   result = paths = null;
   traceNote = "";
@@ -30,6 +32,8 @@ function submitTrace() {
 }
 
 function tracePanel() {
+  tunePanel();
+  brushPanel();
   byId("preset").disabled = !picture;
   byId("preset").value = model.preset;
   byId("pick").disabled = !sampledBackground;
@@ -66,11 +70,13 @@ function traceReply(message) {
     result = message.result || null;
     paths = result && tracePaths(result);
     traceNote = message.reason || "";
-    if (result) sampledBackground = true;
+    if (result) { sampledBackground = true; requestEvidence(); }
     if (result && waitingTable) exportReady();
     else waitingTable = null;
     tracePanel();
     requestOverlay();
+  } else if ("maskRevision" in message) {
+    receiveEvidence(message);
   } else if ("picked" in message) {
     if (message.picked === traceRevision && picking) {
       setPicking(false);
@@ -93,6 +99,7 @@ function changeLine(key, value) {
 }
 
 function setPicking(on) {
+  if (on) setErasing(false);
   picking = on;
   tracePanel();
   requestOverlay();
@@ -182,7 +189,8 @@ function drawTrace() {
   ink.translate(left, topOffset);
   ink.scale(scale, scale);
   ink.lineJoin = "round";
-  for (const [color, width] of [["white", 3.5], ["#a01968", 1.7]]) {
+  const pens = viewMode === "result" ? [["white", 3.5], ["#a01968", 1.7]] : [["#272338", Math.min(0.8, scale * 0.5)]];
+  for (const [color, width] of pens) {
     ink.strokeStyle = color;
     ink.lineWidth = width / scale;
     ink.stroke(paths.solid);
@@ -191,7 +199,7 @@ function drawTrace() {
     ink.setLineDash([]);
   }
   for (const part of result.parts) {
-    if (scale < 4 && part.length !== 1) continue;
+    if (viewMode !== "result" || (scale < 4 && part.length !== 1)) continue;
     ink.beginPath();
     const radius = 2.2 / scale;
     for (const [x,y] of part) {

@@ -50,7 +50,9 @@ impl Default for TraceParams {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Trace {
-    pub(crate) lattice: Frame,
+    /// Sampling lattice for the mask, missed pixels and stroke profiles.
+    pub lattice: Frame,
+    pub mask: crate::MaskRuns,
     pub(crate) bands: Vec<Vec<[f64; 3]>>,
     /// Separate polylines, in the original image's pixel coordinates.
     pub parts: Vec<Vec<[f64; 2]>>,
@@ -105,9 +107,9 @@ pub(crate) fn trace_with(
     settings: &crate::Settings,
 ) -> Result<Trace, Error> {
     let params = &settings.params;
-    if !settings.valid_path(f64::from(image.width()).hypot(f64::from(image.height()))) {
-        return Err(Error::InvalidTraceParams);
-    }
+    settings
+        .check_path(f64::from(image.width()).hypot(f64::from(image.height())))
+        .map_err(|_| Error::InvalidTraceParams)?;
     let region = Region::new(image, area)?;
     let background = region.background;
     let mut direction = crate::direction::measured_frame(&region, *frame);
@@ -129,27 +131,40 @@ pub(crate) fn trace_with(
     }
     let follow =
         |(color, peak)| trace_color(&region, &guides, area, lattice, color, peak, settings);
-    let primary = ink.map(follow).filter(|t| !t.parts.is_empty());
+    let mut primary = ink.map(follow);
+    let nonempty = primary.as_ref().filter(|t| !t.parts.is_empty());
     let mostly_filled = |t: &Trace| {
         let q = t.quality;
         q.filled_length > q.length - q.filled_length
     };
     // A path made mostly of fills may follow dots. Vote again including the long plateaus.
-    if primary.as_ref().is_none_or(mostly_filled) {
+    if nonempty.is_none_or(mostly_filled) {
         let auto = TraceParams {
             line_color: None,
             ..*params
         };
         if let Some(next) = stroke(&region, &lattice, &guides, &auto, true)
-            && primary.as_ref().is_none_or(|t| t.line_color != next.0)
+            && nonempty.is_none_or(|t| t.line_color != next.0)
         {
             let alternate = follow(next);
             if !alternate.parts.is_empty() {
                 return Ok(alternate);
             }
+            if primary
+                .as_ref()
+                .is_none_or(|t| t.parts.is_empty() && t.mask.ink.is_empty())
+            {
+                primary = Some(alternate);
+            }
         }
     }
-    Ok(primary.unwrap_or_else(|| Trace {
+    let mask = match primary {
+        Some(t) if !t.parts.is_empty() => return Ok(t),
+        Some(t) => t.mask,
+        None => Default::default(),
+    };
+    Ok(Trace {
+        mask,
         parts: Vec::new(),
         lattice,
         bands: Vec::new(),
@@ -160,7 +175,7 @@ pub(crate) fn trace_with(
             .unwrap_or(background.map(|c| c.round() as u8)),
         width: 0.,
         quality: Default::default(),
-    }))
+    })
 }
 
 fn trace_color(
@@ -289,16 +304,22 @@ fn trace_color(
     let (parts, bands): (Vec<_>, Vec<_>) = path::join(
         parts,
         &lattice,
-        settings.end_gap_px.unwrap_or(limit),
+        if params.max_gap_px == 0. {
+            0.
+        } else {
+            settings.end_gap_px.unwrap_or(limit)
+        },
         &mut filled,
     )
     .into_iter()
     .map(|p| (p.points, p.band))
     .unzip();
+    let (quality, mask) = crate::quality::measure(&mask, first, &lattice, &parts, &filled);
     Trace {
         lattice,
         bands,
-        quality: crate::quality::measure(&mask, first, &lattice, &parts, &filled),
+        quality,
+        mask,
         filled,
         parts,
         background,

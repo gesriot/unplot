@@ -10,6 +10,8 @@
   <script defer src="area.js"></script>
   <script defer src="project.js"></script>
   <script defer src="trace.js"></script>
+  <script defer src="views.js"></script>
+  <script defer src="tuning.js"></script>
 </head>
 <body>
   <header>
@@ -34,7 +36,11 @@
       <div id="loading" role="status" hidden>Загрузка…</div>
       <div id="error" role="alert" hidden><span id="message"></span><button id="dismiss">Закрыть</button></div>
     </div>
-    <footer><span id="position">X –　 Y –</span><span id="status-scale">–</span></footer>
+    <footer><div id="views" role="group" aria-label="Режим просмотра">
+      <button data-view="result" aria-pressed="true" title="Результат (1)">Результат</button>
+      <button data-view="mask" aria-pressed="false" title="Маска (2)">Маска</button>
+      <button data-view="missed" aria-pressed="false" title="Пропуски (3)">Пропуски</button>
+    </div><span id="position">X –　 Y –</span><span id="status-scale">–</span></footer>
   </main>
   <aside>
     <section id="axes" aria-labelledby="axes-title">
@@ -56,7 +62,11 @@
       <h2 id="line-title">2 Линия</h2>
       <div class="line-info"><span id="swatch"></span><span id="line-color">–</span><span id="line-width"></span></div>
       <div class="line-actions"><button id="pick" aria-pressed="false" disabled>Пипетка</button>
-        <button id="auto-color" disabled>Авто</button></div>
+        <button id="auto-color" disabled>Авто</button>
+        <button id="eraser" aria-pressed="false" title="Ластик (E)" disabled>Ластик</button></div>
+      <div id="brush-controls" hidden><label for="brush-size">Диаметр кисти, пкс экрана</label>
+        <input id="brush-size" type="number" min="1" max="512" value="24" title="Размер кисти ([ и ])"></div>
+      <button id="clear-erase" hidden></button>
       <p id="pick-help" class="hint" hidden>Щёлкните по линии. Esc – отмена.</p>
     </section>
     <section class="trace-section" aria-labelledby="preset-title">
@@ -67,6 +77,10 @@
         <option value="dashed">Пунктир</option><option value="scan">Сжатый JPEG / скан</option>
       </select>
       <p id="result-mode" class="hint"></p>
+      <details id="tuning"><summary>Тонкая настройка</summary>
+        <div id="tuning-fields"></div>
+        <button id="reset-tuning" disabled>Как в пресете</button>
+      </details>
     </section>
     <section class="trace-section" aria-labelledby="result-title">
       <div class="heading"><h2 id="result-title">4 Результат</h2><span id="trace-time"></span></div>

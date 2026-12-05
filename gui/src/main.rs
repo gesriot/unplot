@@ -166,6 +166,16 @@ fn run() -> Result<()> {
     let builder = WebViewBuilder::new_with_web_context(&mut context);
     #[cfg(not(windows))]
     let builder = WebViewBuilder::new();
+    let presets = {
+        use unplot::Preset::*;
+        [Auto, Smooth, Steps, Noisy, Dashed, Scan].map(|p| (p, p.settings()))
+    };
+    let init = format!(
+        "window.isMac = {}; window.presets = Object.fromEntries({}); window.defaultTolerance = {};",
+        cfg!(target_os = "macos"),
+        serde_json::to_string(&presets)?,
+        unplot::DEFAULT_TOLERANCE
+    );
     let webview = builder
         .with_custom_protocol("unplot".into(), move |_, request| {
             let path = request.uri().path();
@@ -175,6 +185,14 @@ fn run() -> Result<()> {
                     include_str!("ui.html").as_bytes().into(),
                 ),
                 "/ui.css" => ("text/css", include_str!("ui.css").as_bytes().into()),
+                "/tuning.js" => (
+                    "text/javascript; charset=utf-8",
+                    include_str!("tuning.js").as_bytes().into(),
+                ),
+                "/views.js" => (
+                    "text/javascript; charset=utf-8",
+                    include_str!("views.js").as_bytes().into(),
+                ),
                 "/trace.js" => (
                     "text/javascript; charset=utf-8",
                     include_str!("trace.js").as_bytes().into(),
@@ -212,7 +230,7 @@ fn run() -> Result<()> {
                 .expect("static response headers are valid")
         })
         .with_url("unplot://localhost/")
-        .with_initialization_script(format!("window.isMac = {};", cfg!(target_os = "macos")))
+        .with_initialization_script(init)
         .with_document_title_changed_handler(move |title| title_window.set_title(&title))
         .with_ipc_handler(move |req| match serde_json::from_str(req.body()) {
             Ok(message) => {
@@ -302,6 +320,7 @@ fn run() -> Result<()> {
                     .map(|(doc, draft)| {
                         Ok::<_, anyhow::Error>(live::Job {
                             image: doc.raster.clone(),
+                            erased: doc.erased.clone(),
                             project: doc.project(draft, area)?,
                         })
                     })
@@ -321,11 +340,16 @@ fn run() -> Result<()> {
                     notify(message);
                 }
             }
+            Event::UserEvent(Action::Window(Message::Mask { revision, missed })) => {
+                if revision == queue.revision && let Some(view) = &queue.ready {
+                    notify(view.mask(revision, missed));
+                }
+            }
             Event::UserEvent(Action::Window(Message::Pick { revision, point })) => {
-                let color = document
+                let color = queue
+                    .sample
                     .as_ref()
-                    .zip(queue.background)
-                    .and_then(|(doc, bg)| unplot::sample_line_color(&doc.raster, point, bg));
+                    .and_then(|(im, bg)| unplot::sample_line_color(im, point, *bg));
                 notify(json!({"picked": revision, "color": color}));
             }
             Event::UserEvent(Action::Window(Message::Export { revision, tsv, comma, levels })) => {
@@ -393,7 +417,7 @@ fn run() -> Result<()> {
                 loading = false;
                 if let Some(doc) = staged.take() && ok {
                     queue.replace(queue.revision + 1, None);
-                    queue.background = None;
+                    queue.sample = None;
                     document = Some(doc);
                 }
             }

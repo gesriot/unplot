@@ -33,6 +33,13 @@ impl TraceQuality {
     }
 }
 
+/// Inclusive ranges [column, first row, last row] in the sampling frame.
+#[derive(Debug, Default)]
+pub struct MaskRuns {
+    pub ink: Vec<[i64; 3]>,
+    pub missed: Vec<[i64; 3]>,
+}
+
 // Retain the observed runs after suppressing guides and before painting gaps.
 pub(crate) fn mask(columns: &[Vec<Run>]) -> Vec<Vec<(i64, i64)>> {
     let bounds = |r: &Run| (r.start.ceil() as i64, r.end.floor() as i64);
@@ -48,7 +55,7 @@ pub(crate) fn measure(
     frame: &Frame,
     parts: &[Vec<Point>],
     filled: &[[Point; 2]],
-) -> TraceQuality {
+) -> (TraceQuality, MaskRuns) {
     let fills = fills_index(filled);
     let mut nearby = vec![Vec::new(); mask.len()];
     let (mut length, mut observed, mut hits) = (0., 0., 0.);
@@ -82,18 +89,33 @@ pub(crate) fn measure(
             }
         }
     }
+    let mut runs = MaskRuns::default();
     let (mut near, mut pixels) = (0usize, 0usize);
     for (i, col) in mask.iter().enumerate() {
         let x = (first + i as i64) as f64;
         for &(lo, hi) in col {
+            if lo > hi {
+                continue;
+            }
+            let column = first + i as i64;
+            runs.ink.push([column, lo, hi]);
             pixels += (hi - lo + 1) as usize;
-            near += (lo..=hi)
-                .filter(|&y| {
-                    nearby[i]
-                        .iter()
-                        .any(|line| line.distance_2(&[x, y as f64]) <= 2.25)
-                })
-                .count();
+            let mut start = lo;
+            for y in lo..=hi {
+                if nearby[i]
+                    .iter()
+                    .any(|line| line.distance_2(&[x, y as f64]) <= 2.25)
+                {
+                    near += 1;
+                    if start < y {
+                        runs.missed.push([column, start, y - 1]);
+                    }
+                    start = y + 1;
+                }
+            }
+            if start <= hi {
+                runs.missed.push([column, start, hi]);
+            }
         }
     }
     let coverage = near as f64 / pixels.max(1) as f64;
@@ -102,14 +124,17 @@ pub(crate) fn measure(
         .iter()
         .map(|[a, b]| (a[0] - b[0]).hypot(a[1] - b[1]))
         .sum();
-    TraceQuality {
-        coverage,
-        hit,
-        parts: parts.len(),
-        fills: filled.len(),
-        filled_length,
-        length,
-    }
+    (
+        TraceQuality {
+            coverage,
+            hit,
+            parts: parts.len(),
+            fills: filled.len(),
+            filled_length,
+            length,
+        },
+        runs,
+    )
 }
 
 #[cfg(test)]
@@ -136,6 +161,18 @@ mod tests {
             },
         )?
         .quality)
+    }
+
+    #[test]
+    fn missed_pixels_are_the_complement_of_coverage_in_the_sampling_frame() -> Result<()> {
+        let frame = Frame::new([6., 12.], [106., 18.], [3., 62.])?;
+        let path = vec![frame.to_pixel([0., 2.]), frame.to_pixel([3., 2.])];
+        let mask = vec![vec![(0, 6)]; 4];
+        let (q, runs) = measure(&mask, 0, &frame, &[path], &[]);
+        let count = |rows: &[[i64; 3]]| rows.iter().map(|r| r[2] - r[1] + 1).sum::<i64>();
+        assert_eq!((count(&runs.missed), count(&runs.ink)), (16, 28));
+        assert!((1. - q.coverage - 16. / 28.).abs() < 1e-12);
+        Ok(())
     }
 
     #[test]

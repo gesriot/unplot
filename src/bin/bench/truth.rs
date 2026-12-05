@@ -113,6 +113,7 @@ impl Truth {
                 y: axis(&c.y_axis, values[1], values[3])?,
                 area: Some(self.area),
                 preset: Default::default(),
+                erase: Vec::new(),
                 settings: Default::default(),
             },
             values,

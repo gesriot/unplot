@@ -1,7 +1,7 @@
 use crate::axes::Draft;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{
     ffi::OsStr,
     fs,
@@ -17,8 +17,20 @@ pub(crate) struct Document {
     pub(crate) image: Option<PathBuf>,
     pub(crate) file: Option<PathBuf>,
     pub(crate) raster: Arc<RgbImage>,
+    pub(crate) erased: Arc<Mutex<Option<crate::live::Erased>>>,
     settings: Map<String, Value>,
 }
+
+const TUNING: [&str; 8] = [
+    "color_tolerance",
+    "strong_threshold",
+    "weak_threshold",
+    "line_width",
+    "speck_radius",
+    "max_gap_px",
+    "output",
+    "smooth_window",
+];
 
 pub(crate) fn name(path: &Path) -> String {
     path.file_name()
@@ -55,12 +67,18 @@ impl Document {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
-            let project = Project::read(&path)?;
+            let mut project = Project::read(&path)?;
+            let color = project.settings.remove("line_color");
+            let tuning: Map<_, _> = TUNING
+                .into_iter()
+                .filter_map(|key| project.settings.remove(key).map(|v| (key.to_owned(), v)))
+                .collect();
             state = json!({
                 "points":project.points,
                 "values":[project.x.values[0],project.y.values[0],project.x.values[1],project.y.values[1]],
                 "scales":[project.x.scale,project.y.scale],
-                "quad":project.area, "preset":project.preset, "color":project.settings.get("line_color"),
+                "quad":project.area, "preset":project.preset, "color":color,
+                "settings":tuning, "erase":project.erase,
             });
             let image = path.with_file_name(project.image);
             doc.settings = project.settings;
@@ -95,12 +113,14 @@ impl Document {
         format!("{}.unplot.json", stem.to_string_lossy())
     }
 
-    pub(crate) fn project(&self, draft: Draft, area: Option<Quad>) -> Result<Project> {
+    pub(crate) fn project(&self, mut draft: Draft, area: Option<Quad>) -> Result<Project> {
         let [Some(origin), Some(xmax), Some(ymax)] = draft.points else {
             bail!("Установите три метки и введите значения осей.");
         };
         let preset = draft.preset;
         let mut settings = self.settings.clone();
+        settings.append(&mut draft.settings);
+        let erase = std::mem::take(&mut draft.erase);
         if let Some(color) = draft.color {
             settings.insert("line_color".into(), json!(color));
         } else {
@@ -120,12 +140,19 @@ impl Document {
             y,
             area,
             preset,
+            erase,
             settings,
         })
     }
 
     pub(crate) fn save(&mut self, path: &Path, draft: Draft, area: Option<Quad>) -> Result<()> {
         let mut project = self.project(draft, area)?;
+        let (_, _, effective) = project.resolve()?;
+        let effective = serde_json::to_value(effective)?;
+        let base = serde_json::to_value(project.preset.settings())?;
+        project
+            .settings
+            .retain(|key, _| !TUNING.contains(&key.as_str()) || effective[key] != base[key]);
         let dir = path
             .parent()
             .context("Не указана папка проекта")?
@@ -153,7 +180,6 @@ impl Document {
         project.image = relative(&image, &dir)?;
         // Keep the sidecar only after the project has also been written.
         if self.image.is_none() {
-            project.resolve()?;
             let mut tmp = tempfile::NamedTempFile::new_in(&dir)
                 .context("Не удалось создать файл картинки")?;
             tmp.write_all(&unplot::encode_png(&self.raster)?)
@@ -182,6 +208,8 @@ mod tests {
     fn draft() -> Draft {
         Draft {
             preset: Preset::Auto,
+            settings: Map::new(),
+            erase: Vec::new(),
             color: None,
             points: [Some([5., 40.]), Some([95., 43.]), Some([6., 3.])],
             values: ["23:59", "1,00", "00:02", "100"].map(str::to_owned),
@@ -232,6 +260,10 @@ mod tests {
         let mut p = Project::read(&path)?;
         assert_eq!(p.image, Path::new("один.png"));
         p.preset = Preset::Steps;
+        p.erase = vec![unplot::EraseStroke {
+            radius: 4.5,
+            points: vec![[2.5, 1.], [3., 2.]],
+        }];
         p.settings = Map::from_iter([
             ("color_tolerance".into(), json!(36)),
             ("extra".into(), json!([1, 2])),
@@ -253,9 +285,26 @@ mod tests {
             let p2 = Project::read(&path)?;
             assert_eq!(p2.area, Some(q));
             assert_eq!(p2.settings, p.settings);
+            assert_eq!(p2.erase, p.erase);
             assert_eq!(p2.preset, p.preset);
             assert_eq!(p2.image, p.image);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_non_default_tuning_is_written() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("settings.json");
+        let mut doc = Document::from_raster(unplot::decode(&png()?)?);
+        let mut d = draft();
+        d.preset = Preset::Smooth;
+        d.settings = serde_json::from_value(json!({"line_width":null,"color_tolerance":36,
+            "strong_threshold":0.38,"smooth_window":9,"max_gap_px":0}))?;
+        doc.save(&path, d, None)?;
+        let p = Project::read(&path)?;
+        assert_eq!(json!(p.settings), json!({"smooth_window":9,"max_gap_px":0}));
+        assert!(serde_json::to_value(p)?.get("erase").is_none());
         Ok(())
     }
 

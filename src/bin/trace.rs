@@ -69,6 +69,11 @@ fn run() -> Result<()> {
     let image_path = path.with_file_name(&project.image);
     let image = unplot::load(&image_path)?;
     let read = start.elapsed();
+    let image = if project.erase.is_empty() {
+        image
+    } else {
+        unplot::erase_strokes(&image, &area, &project.erase)?
+    };
     let t = s.trace(&image, &c.frame, &area)?;
     let out = s.output(&t, &c.frame)?;
     let traced = start.elapsed() - read;

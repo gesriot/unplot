@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use unplot::{Calibration, ExportOptions, Output, OutputMode, Project, RgbImage, export_table};
 
 use crate::document::Document;
@@ -8,20 +12,57 @@ use crate::document::Document;
 pub(crate) struct Job {
     pub(crate) image: Arc<RgbImage>,
     pub(crate) project: Project,
+    pub(crate) erased: Arc<Mutex<Option<Erased>>>,
+}
+
+pub(crate) struct Erased {
+    area: [[f64; 2]; 4],
+    strokes: Vec<unplot::EraseStroke>,
+    image: Arc<RgbImage>,
 }
 
 pub(crate) struct ResultView {
     calibration: Calibration,
     output: Output,
-    pub(crate) background: [f64; 3],
+    background: [f64; 3],
+    image: Arc<RgbImage>,
     overlay: Value,
+    mask: unplot::MaskRuns,
+    lattice: unplot::Frame,
 }
 
 impl Job {
     pub(crate) fn run(self) -> Result<Box<ResultView>> {
         let start = Instant::now();
         let (c, area, settings) = self.project.resolve()?;
-        let trace = settings.trace(&self.image, &c.frame, &area)?;
+        let image = {
+            let mut cache = self
+                .erased
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Не удалось получить копию изображения"))?;
+            if self.project.erase.is_empty() {
+                *cache = None;
+                self.image
+            } else if let Some(entry) = cache.as_ref()
+                && entry.area == area
+                && entry.strokes == self.project.erase
+            {
+                entry.image.clone()
+            } else {
+                let image = Arc::new(unplot::erase_strokes(
+                    &self.image,
+                    &area,
+                    &self.project.erase,
+                )?);
+                *cache = Some(Erased {
+                    area,
+                    strokes: self.project.erase,
+                    image: image.clone(),
+                });
+                image
+            }
+        };
+        let trace = settings.trace(&image, &c.frame, &area)?;
         let output = settings.output(&trace, &c.frame)?;
         let q = trace.quality;
         let mode = match output.mode {
@@ -75,12 +116,25 @@ impl Job {
             calibration: c,
             output,
             background: trace.background,
+            image,
+            mask: trace.mask,
+            lattice: trace.lattice,
             overlay,
         }))
     }
 }
 
 impl ResultView {
+    pub(crate) fn mask(&self, revision: u64, missed: bool) -> Value {
+        let basis = [[0., 0.], [1., 0.], [0., 1.]].map(|p| self.lattice.to_pixel(p));
+        let runs = if missed {
+            &self.mask.missed
+        } else {
+            &self.mask.ink
+        };
+        json!({"maskRevision":revision, "missed":missed, "basis":basis, "runs":runs})
+    }
+
     pub(crate) fn table(&self, options: ExportOptions) -> Result<String> {
         Ok(export_table(&self.output, &self.calibration, options)?)
     }
@@ -147,7 +201,7 @@ pub(crate) struct Queue {
     running: bool,
     pending: Option<Job>,
     pub(crate) ready: Option<Box<ResultView>>,
-    pub(crate) background: Option<[f64; 3]>,
+    pub(crate) sample: Option<(Arc<RgbImage>, [f64; 3])>,
 }
 
 impl Queue {
@@ -178,7 +232,7 @@ impl Queue {
         self.running = false;
         let message = (revision == self.revision).then(|| match result {
             Ok(mut view) => {
-                self.background = Some(view.background);
+                self.sample = Some((view.image.clone(), view.background));
                 let mut message = json!({"traced":revision});
                 message["result"] = view.overlay.take();
                 self.ready = Some(view);
@@ -209,6 +263,7 @@ mod tests {
             "x":{"values":["0","1"]}, "y":{"values":["-3","8"]}, "preset":"steps"
         }))?;
         Ok(Job {
+            erased: Default::default(),
             image: Arc::new(image),
             project,
         })
@@ -238,10 +293,50 @@ mod tests {
     }
 
     #[test]
+    fn erased_raster_is_shared_until_the_search_area_or_strokes_change() -> Result<()> {
+        let first = job()?;
+        let image = first.image;
+        let erased = first.erased;
+        let run = |area, points: Vec<[f64; 2]>, width| -> Result<_> {
+            let mut project = job()?.project;
+            project.area = area;
+            if !points.is_empty() {
+                project
+                    .erase
+                    .push(unplot::EraseStroke { radius: 3., points });
+            }
+            project.settings.insert("line_width".into(), json!(width));
+            Job {
+                image: image.clone(),
+                erased: erased.clone(),
+                project,
+            }
+            .run()
+        };
+        let stroke = vec![[25., 12.]];
+        let a = run(None, stroke.clone(), 1.)?;
+        let b = run(None, stroke.clone(), 2.)?;
+        assert!(Arc::ptr_eq(&a.image, &b.image));
+        let area = Some([[2., 1.], [44., 1.], [44., 27.], [2., 27.]]);
+        let c = run(area, stroke, 2.)?;
+        assert!(!Arc::ptr_eq(&b.image, &c.image));
+        let d = run(area, vec![[28., 12.]], 2.)?;
+        assert!(!Arc::ptr_eq(&c.image, &d.image));
+        assert!(Arc::ptr_eq(&run(area, vec![], 2.)?.image, &image));
+        Ok(())
+    }
+
+    #[test]
     fn window_exports_the_core_output_with_all_separator_options() -> Result<()> {
-        let job = job()?;
+        let mut job = job()?;
+        job.project.erase.push(unplot::EraseStroke {
+            radius: 2.,
+            points: vec![[18., 11.5], [30., 12.5]],
+        });
+        job.project.settings.insert("max_gap_px".into(), json!(0));
         let (c, area, s) = job.project.resolve()?;
-        let traced = s.trace(&job.image, &c.frame, &area)?;
+        let clean = unplot::erase_strokes(&job.image, &area, &job.project.erase)?;
+        let traced = s.trace(&clean, &c.frame, &area)?;
         let out = s.output(&traced, &c.frame)?;
         let view = job.run()?;
         assert!(!view.output.parts.is_empty());

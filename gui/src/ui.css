@@ -99,3 +99,23 @@ dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20
 #doubtful { padding: 7px 9px; margin-top: 6px; border-left: 3px solid var(--warn); background: var(--bg); font-size: 13px; }
 #pick[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 #result-mode:not(:empty), #export-csv { margin-top: 6px; }
+
+footer { align-items: center; gap: 10px; }
+#views { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; flex-shrink: 0; }
+#views button { border: 0; padding: 3px 9px; border-radius: 0; font-size: 12px; }
+#views button + button { border-left: 1px solid var(--line); }
+#views [aria-pressed="true"], #eraser[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-2); }
+#status-scale { margin-left: auto; }
+canvas.brush:not(.pan):not(.dragging) { cursor: none; }
+#brush-controls, .tune-inputs, .tune-heading { display: flex; align-items: center; gap: 8px; }
+#brush-controls { margin: 6px 0; font-size: 12px; }
+#brush-size, .tune-inputs input[type="number"] { width: 65px; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 3px; }
+#tuning { margin-top: 10px; font-size: 13px; }
+#tuning summary { cursor: pointer; font-weight: 600; }
+.tune-row { padding: 7px 0; border-bottom: 1px solid var(--line); }
+.tune-heading { justify-content: space-between; margin-bottom: 2px; }
+.tune-heading button { font-size: 11px; padding: 2px 6px; }
+.tune-row:not(.modified) .tune-heading button { visibility: hidden; }
+.tune-row.modified .tune-heading > label { color: var(--accent-2); font-weight: 650; }
+.tune-inputs input[type="range"] { flex: 1; min-width: 0; }
+#reset-tuning { margin-top: 7px; }

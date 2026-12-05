@@ -19,6 +19,8 @@ pub struct Project {
     pub area: Option<[[f64; 2]; 4]>,
     #[serde(default)]
     pub preset: Preset,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub erase: Vec<crate::EraseStroke>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub settings: Map<String, Value>,
 }
@@ -40,6 +42,9 @@ impl Project {
                 "Нужен относительный путь к файлу изображения",
             ));
         }
+        for stroke in &self.erase {
+            stroke.validate()?;
+        }
         let c = Calibration::new(self.points, &self.x, &self.y)?;
         let area = match self.area {
             Some(q) if convex(&q) => q,
@@ -51,9 +56,7 @@ impl Project {
             v[key] = value.clone();
         }
         let s: Settings = serde_json::from_value(v).map_err(Error::SettingType)?;
-        if !s.valid_path(f64::MAX) {
-            return Err(Error::InvalidTraceParams);
-        }
+        s.check_path(f64::MAX)?;
         crate::output::validate_window(s.smooth_window)?;
         if matches!(s.output, OutputMode::Simplified(t) if !t.is_finite() || t < 0.) {
             return Err(Error::InvalidOutputTolerance);

@@ -33,25 +33,49 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub(crate) fn valid_path(&self, max_width: f64) -> bool {
-        let params = &self.params;
-        params.color_tolerance.is_finite()
-            && params.color_tolerance > 0.
-            && self.line_width.is_none_or(|w| w > 0. && w <= max_width)
-            && self.end_gap_px.is_none_or(|v| v.is_finite() && v >= 0.)
-            && params.weak_threshold > 0.
-            && params.weak_threshold <= params.strong_threshold
-            && params.strong_threshold <= 1.
-            && [
-                self.speck_radius,
-                params.jump_penalty,
-                params.gap_penalty,
-                params.gap_open,
-                params.max_gap_px,
-                params.max_gap_widths,
-            ]
-            .iter()
-            .all(|v| v.is_finite() && *v >= 0.)
+    pub(crate) fn check_path(&self, max_width: f64) -> Result<(), Error> {
+        let p = &self.params;
+        if !p.color_tolerance.is_finite() || p.color_tolerance <= 0. {
+            return Err(Error::Values(
+                "Допуск цвета должен быть положительным числом",
+            ));
+        }
+        if self.line_width.is_some_and(|w| !(w > 0. && w <= max_width)) {
+            return Err(Error::Values(
+                "Толщина линии должна быть положительной и не больше диагонали изображения",
+            ));
+        }
+        if !(p.weak_threshold > 0.
+            && p.weak_threshold <= p.strong_threshold
+            && p.strong_threshold <= 1.)
+        {
+            return Err(Error::Values(
+                "Порог должен быть больше нуля и не больше единицы, слабый порог не может превышать сильный",
+            ));
+        }
+        if !self.speck_radius.is_finite() || self.speck_radius < 0. {
+            return Err(Error::Values(
+                "Радиус пятна должен быть конечным и неотрицательным",
+            ));
+        }
+        if !p.max_gap_px.is_finite() || p.max_gap_px < 0. {
+            return Err(Error::Values(
+                "Длина разрыва должна быть конечной и неотрицательной",
+            ));
+        }
+        if ![
+            p.jump_penalty,
+            p.gap_penalty,
+            p.gap_open,
+            p.max_gap_widths,
+            self.end_gap_px.unwrap_or(0.),
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.)
+        {
+            return Err(Error::InvalidTraceParams);
+        }
+        Ok(())
     }
 
     /// Measure the path and its stroke profiles inside the search area.
@@ -184,6 +208,10 @@ mod tests {
             let (f, b) = scan(&im, &Preset::Dashed.settings())?;
             assert!(a.parts.len() > 1);
             assert_eq!(b.parts.len(), 1);
+            let mut disabled = Preset::Dashed.settings();
+            disabled.params.max_gap_px = 0.;
+            let (_, separate) = scan(&im, &disabled)?;
+            assert!(separate.parts.len() > 1 && separate.filled.is_empty());
             assert!(!b.filled.is_empty());
             let out = b.output(&f, OutputMode::Envelope)?;
             assert_eq!(out.parts.len(), 2);

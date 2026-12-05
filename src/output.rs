@@ -447,6 +447,7 @@ mod tests {
         Trace {
             bands: Vec::new(),
             lattice: *frame,
+            mask: Default::default(),
             parts: vec![points.into_iter().map(|p| frame.to_pixel(p)).collect()],
             filled: Vec::new(),
             width: 1.,

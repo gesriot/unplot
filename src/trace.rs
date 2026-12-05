@@ -105,7 +105,6 @@ pub(crate) fn trace_with(
     frame: &Frame,
     area: &[[f64; 2]; 4],
     settings: &crate::Settings,
-    guide: Option<&crate::Guide>,
 ) -> Result<Trace, Error> {
     let params = &settings.params;
     settings
@@ -125,19 +124,13 @@ pub(crate) fn trace_with(
         lattice.u = [lattice.u[0].signum(), 0.];
         lattice.v = [0., lattice.v[1].signum()];
     }
-    let band = guide
-        .map(|g| {
-            let [[lo, hi], _] = region.bounds(&lattice);
-            crate::guide::Band::new(g, &lattice, lo.floor() as i64 - 2, hi.ceil() as i64 + 2)
-        })
-        .transpose()?;
-    let band = band.as_ref();
-    let mut ink = stroke(&region, &lattice, &guides, params, false, band);
+    let mut ink = stroke(&region, &lattice, &guides, params, false);
     let contrast = ink.map_or(0., |(rgb, _)| crate::color::contrast(background, rgb));
     if guides.spines.restore_level(contrast) {
-        ink = stroke(&region, &lattice, &guides, params, false, band);
+        ink = stroke(&region, &lattice, &guides, params, false);
     }
-    let follow = |ink| trace_color(&region, &guides, area, lattice, ink, settings, band);
+    let follow =
+        |(color, peak)| trace_color(&region, &guides, area, lattice, color, peak, settings);
     let mut primary = ink.map(follow);
     let nonempty = primary.as_ref().filter(|t| !t.parts.is_empty());
     let mostly_filled = |t: &Trace| {
@@ -150,7 +143,7 @@ pub(crate) fn trace_with(
             line_color: None,
             ..*params
         };
-        if let Some(next) = stroke(&region, &lattice, &guides, &auto, true, band)
+        if let Some(next) = stroke(&region, &lattice, &guides, &auto, true)
             && nonempty.is_none_or(|t| t.line_color != next.0)
         {
             let alternate = follow(next);
@@ -190,9 +183,9 @@ fn trace_color(
     guides: &Guides,
     area: &[[f64; 2]; 4],
     lattice: Frame,
-    (line_color, peak): ([u8; 3], f32),
+    line_color: [u8; 3],
+    peak: f32,
     settings: &crate::Settings,
-    band: Option<&crate::guide::Band>,
 ) -> Trace {
     let params = &settings.params;
     let background = region.background;
@@ -219,9 +212,6 @@ fn trace_color(
             .map_or(0., |v| v[0])
     };
     let sample = |s: i64, t: i64| {
-        if band.is_some_and(|b| !b.contains(s, t)) {
-            return 0.;
-        }
         if direct {
             return get(ox + s * lattice.u[0] as i64, oy + t * lattice.v[1] as i64);
         }
@@ -239,12 +229,6 @@ fn trace_color(
         let (b_lo, b_hi) = span(&bounds, 0, s as f64);
         let ts = lo.max(b_lo).ceil() as i64..=hi.min(b_hi).floor() as i64;
         limits.push(ts.clone());
-        let ts = if let Some(band) = band {
-            let (a, b) = band.bounds(s);
-            (*ts.start()).max(a.ceil() as i64)..=(*ts.end()).min(b.floor() as i64)
-        } else {
-            ts
-        };
         columns.push(runs(ts.map(|t| (t, sample(s, t))), params));
     }
     path::exclude_boxes(&mut columns);
@@ -285,23 +269,15 @@ fn trace_color(
         },
     );
     let mask = crate::quality::mask(&columns);
-    let repairs = path::repair(
-        &mut columns,
-        |i, y| limits[i].contains(&y) && band.is_none_or(|b| b.contains(first + i as i64, y)),
-        pen,
-        limit,
-        params,
-        peak,
-        |x, y| sample(first + x as i64, y),
-    );
+    let repairs = path::repair(&mut columns, &limits, pen, limit, params, peak, |x, y| {
+        sample(first + x as i64, y)
+    });
     let sample = |s: i64, t: i64| sample(s, t).max(repairs.alpha((s - first) as usize, t));
     let mut costs = *params;
     if repairs.fragmented {
         costs.gap_open /= 2.; // Repeated interruptions reduce the cost of opening a gap.
     }
-    let selected = path::viterbi(&columns, &costs, peak, |i, y| {
-        band.map_or(0., |b| b.penalty([(first + i as i64) as f64, y]))
-    });
+    let selected = path::viterbi(&columns, &costs, peak);
     let width = settings
         .line_width
         .unwrap_or_else(|| line_width(&selected, first, sample, params));
@@ -331,7 +307,6 @@ fn trace_color(
             settings.end_gap_px.unwrap_or(limit)
         },
         &mut filled,
-        band,
     )
     .into_iter()
     .map(|p| (p.points, p.band))

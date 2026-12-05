@@ -50,7 +50,7 @@ fn lengths(a: Point, b: Point, index: &RTree<Line<Point>>, radius2: f64) -> (f64
 }
 
 /// Visit both ends of each part and points every 0.25 px along it.
-pub(super) fn walk(parts: &[Vec<Point>], mut sample: impl FnMut(Point)) {
+fn walk(parts: &[Vec<Point>], mut sample: impl FnMut(Point)) {
     for part in parts {
         sample(part[0]);
         let mut walked = 0.0;

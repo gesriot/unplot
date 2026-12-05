@@ -168,7 +168,6 @@ pub(crate) fn stroke(
     guides: &crate::guides::Guides,
     params: &crate::TraceParams,
     include_levels: bool,
-    band: Option<&crate::guide::Band>,
 ) -> Option<([u8; 3], f32)> {
     let background = region.background;
     let bg = background.map(|v| v as f32);
@@ -182,11 +181,7 @@ pub(crate) fn stroke(
     for s in (s0.ceil() as i64..=s1.floor() as i64).step_by(step) {
         let mut votes = [[Ink::default(); 2]; 2];
         let mut inside = false;
-        let (lo, hi) = band.map_or((t0, t1), |b| b.bounds(s));
-        for t in lo.max(t0).ceil() as i64..=hi.min(t1).floor() as i64 {
-            if band.is_some_and(|b| !b.contains(s, t)) {
-                continue;
-            }
+        for t in t0.ceil() as i64..=t1.floor() as i64 {
             let Some((x, y, rgb)) = region.nearest(frame, s as f64, t as f64) else {
                 continue;
             };

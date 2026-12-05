@@ -92,7 +92,6 @@ pub(super) fn save(
     source: &Path,
     preset: Preset,
     settings: Settings,
-    guide: Option<&unplot::Guide>,
 ) -> Result<()> {
     let parent = source.parent().context("Нет папки эталона")?;
     let input = parent.canonicalize()?;
@@ -125,7 +124,6 @@ pub(super) fn save(
             project.settings.insert(k.clone(), v.clone());
         }
     }
-    project.set_guide(guide)?;
     project.save(
         &dest
             .join(source.file_name().context("Нет имени эталона")?)

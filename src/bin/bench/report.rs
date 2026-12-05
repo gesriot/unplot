@@ -57,27 +57,6 @@ fn overlay(case: &Case, out: &Path) -> Result<()> {
             [0, 150, 255],
         );
     }
-    if let Some(g) = &case.guide {
-        for pair in g.polyline()?.windows(2) {
-            line(&mut image, pair[0], pair[1], [195, 137, 25]);
-        }
-        for &[x, y] in &g.points {
-            for d in -3..=3 {
-                pixel(
-                    &mut image,
-                    x.floor() as i64 + d,
-                    y.floor() as i64,
-                    [125, 74, 0],
-                );
-                pixel(
-                    &mut image,
-                    x.floor() as i64,
-                    y.floor() as i64 + d,
-                    [125, 74, 0],
-                );
-            }
-        }
-    }
     let upper = if case.mode == unplot::OutputMode::Envelope {
         [0, 125, 195]
     } else {
@@ -181,13 +160,7 @@ pub(super) fn worst(cases: &[Case], n: usize, folder: Option<&Path>) -> Result<(
     Ok(())
 }
 
-pub(super) fn compare(
-    cases: &[Case],
-    path: &Path,
-    guided: bool,
-    count: usize,
-    overlays: Option<&Path>,
-) -> Result<()> {
+pub(super) fn compare(cases: &[Case], path: &Path) -> Result<()> {
     use std::collections::BTreeMap;
     let mut csv = csv::Reader::from_path(path)?;
     let headers = csv.headers()?;
@@ -245,7 +218,6 @@ pub(super) fn compare(
     println!("|---|---|---:|---:|---:|---:|---:|---:|");
     let mut new = 0;
     let mut regressions = 0;
-    let mut changes = [Vec::new(), Vec::new()];
     for c in cases {
         let Some((before, wrong, jumps, peaks)) = old.remove(&c.path) else {
             new += 1;
@@ -255,15 +227,6 @@ pub(super) fn compare(
         let rate = |n: u64, d: u64| (d > 0).then(|| 100. * n as f64 / d as f64);
         let after = rate(m.covered, m.samples);
         let now = rate(m.false_samples, m.found_samples);
-        if guided && let Some(delta) = before.zip(after).map(|(a, b)| b - a) {
-            let false_delta = wrong.zip(now).map(|(a, b)| b - a);
-            for (set, sign) in changes.iter_mut().zip([1., -1.]) {
-                if sign * delta > 1. || false_delta.is_some_and(|v| -sign * v > 0.5) {
-                    let rank = (sign * delta).max(-sign * false_delta.unwrap_or(0.));
-                    set.push((rank, c, delta, false_delta));
-                }
-            }
-        }
         let matched = c.transitions.distinct_offsets.len();
         let covered = c.transitions.covered_peaks;
         let counts = |old: Option<usize>, new: usize| {
@@ -292,41 +255,5 @@ pub(super) fn compare(
         "Ухудшений: {regressions}. Только в прошлом прогоне: {}. Только в текущем: {new}.",
         old.len()
     );
-    if guided {
-        for (mut set, (label, subdir)) in changes
-            .into_iter()
-            .zip([("Стали лучше", "better"), ("Стали хуже", "worse")])
-        {
-            set.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.path.cmp(&b.1.path)));
-            println!(
-                "\n{label}: {}. Пороги: 1 п. п. полноты или 0,5 п. п. ложной длины.",
-                set.len()
-            );
-            println!(
-                "| Эталон | Δ полноты, п. п. | Δ ложных, п. п. | Эталон вне досягаемости полосы, % |"
-            );
-            println!("|---|---:|---:|---:|");
-            for (i, (_, c, delta, false_delta)) in set.into_iter().enumerate() {
-                println!(
-                    "| {} | {delta:+.3} | {} | {} |",
-                    c.path.display(),
-                    super::display(false_delta),
-                    super::display(c.outside)
-                );
-                if i < count
-                    && let Some(dir) = overlays
-                {
-                    let folder = dir.join(subdir);
-                    fs::create_dir_all(&folder)?;
-                    let stem = c
-                        .path
-                        .file_stem()
-                        .context("Нет имени эталона")?
-                        .to_string_lossy();
-                    overlay(c, &folder.join(format!("{:03}-{stem}.png", i + 1)))?;
-                }
-            }
-        }
-    }
     Ok(())
 }

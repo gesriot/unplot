@@ -211,38 +211,6 @@ function command(id) {
   else if (id === "save" || id === "copy") send("export", {url, copy: id === "copy"});
   else send(id);
 }
-const keys = {open: "O", paste: "V", graph: "S", saveas: window.isMac ? "⇧⌘S" : "Ctrl+Shift+S", undo: "Z", redo: window.isMac ? "⇧⌘Z" : "Ctrl+Y", save: "E", copy: "C"};
-for (const [id, key] of Object.entries(keys)) {
-  const button = byId(id);
-  const label = button.getAttribute("aria-label") || button.textContent;
-  button.title = label + " (" + (["saveas","redo"].includes(id) ? key : (window.isMac ? "⌘" : "Ctrl+") + key) + ")";
-  button.onclick = () => command(id);
-}
-
-const inText = target => target.closest('input[type="text"], textarea, [contenteditable=true]');
-window.addEventListener("keydown", event => {
-  if (event.isComposing || event.altKey || !(window.isMac ? event.metaKey : event.ctrlKey)) return;
-  const text = inText(event.target);
-  if (text && !["KeyO", "KeyE", "KeyS"].includes(event.code)) {
-    if (window.isMac && event.code === "KeyZ") {
-      event.preventDefault(); document.execCommand(event.shiftKey ? "redo" : "undo");
-    }
-    return;
-  }
-  let id = {KeyO:"open", KeyS:"graph", KeyE:"save", KeyC:"copy", KeyV:"paste", KeyZ:"undo"}[event.code];
-  if (event.shiftKey) id = event.code === "KeyS" ? "saveas" : window.isMac && event.code === "KeyZ" ? "redo" : null;
-  if (!window.isMac && event.code === "KeyY" && !event.shiftKey) id = "redo";
-  if (id) { event.preventDefault(); if (!event.repeat) command(id); }
-});
-document.addEventListener("paste", event => {
-  if (inText(event.target)) return;
-  event.preventDefault();
-  send("paste", {text: event.clipboardData?.getData("text/plain") || null});
-});
-document.addEventListener("copy", event => {
-  if (!inText(event.target) && url) { event.preventDefault(); command("copy"); }
-});
-
 function opened(message) {
   clearTimeout(timer);
   doc = message.opened;
@@ -285,6 +253,7 @@ async function receive(m) {
   if (m.opened) { opened(m); return; }
   if ("hover" in m) { byId("stage").classList.toggle("hover", m.hover); return; }
   if (m.guard) {
+    if (help.open) help.close();
     if (!dirty()) send("proceed");
     else { guarded = true; unsaved.returnValue = "cancel"; unsaved.showModal(); }
     return;

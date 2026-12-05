@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>Replot</h1>
+    <div class="brand"><img src="logo.png" alt="" width="36" height="36"><h1>Replot</h1></div>
     <div class="actions">
       <button id="open">Открыть…</button>
       <button id="paste">Вставить</button>
@@ -22,6 +22,7 @@
     <div class="actions export">
       <button id="copy" disabled>Копировать картинку</button>
       <button id="save" disabled>Сохранить PNG…</button>
+      <button id="help-button" aria-haspopup="dialog">Справка</button>
     </div>
   </header>
   <main>
@@ -67,6 +68,24 @@
       </div></details>
     </fieldset>
   </aside>
+  <dialog id="help" aria-labelledby="help-title">
+    <div class="help-heading"><h2 id="help-title">Справка Replot</h2><button id="close-help" autofocus>Закрыть</button></div>
+    <div class="help-body">
+      <section><h3>От таблицы до графика</h3>
+        <ol>
+          <li>В разделе «4 Результат» окна Unplot нажмите «Построить график». Также можно вставить таблицу из буфера или открыть CSV либо TSV.</li>
+          <li>В «Подписях» задайте заголовок и названия осей. В «Осях» выберите диапазоны, шкалу и отсчёт времени.</li>
+          <li>Настройте шрифт и линию в разделе «Вид», выберите размер для отчёта или слайда. «Запомнить как стиль» применит оформление к новым таблицам.</li>
+          <li>Нажмите «Сохранить PNG…» или «Копировать картинку» для вставки в документ.</li>
+          <li>Чтобы вернуться к правкам, нажмите «Сохранить». Файл .replot.json хранит настройки и путь к таблице. Для таблицы из буфера или Unplot рядом появится CSV.</li>
+        </ol>
+      </section>
+      <section><h3 id="keys-title">Сочетания клавиш</h3>
+        <table aria-labelledby="keys-title"><tbody id="help-keys"></tbody></table>
+      </section>
+    </div>
+    <p id="help-version">Replot · Версия {{version}}</p>
+  </dialog>
   <dialog id="unsaved" aria-labelledby="unsaved-title">
     <h2 id="unsaved-title">Сохранить изменения?</h2>
     <form method="dialog">
@@ -76,5 +95,6 @@
     </form>
   </dialog>
   <script>/* SCRIPT */</script>
+  <script>/* SHORTCUTS */</script>
 </body>
 </html>

@@ -72,3 +72,17 @@ dialog { background: var(--panel); color: var(--text); border: 1px solid var(--l
 dialog::backdrop { background: #0006; }
 dialog form { margin-top: 16px; display: flex; gap: 8px; }
 dialog .primary { color: var(--panel); background: var(--accent); }
+
+.brand { display: flex; align-items: center; gap: 8px; }
+#help { width: min(900px, 94vw); max-height: 90vh; padding: 0; }
+#help[open] { display: flex; flex-direction: column; }
+.help-heading { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--line); padding: 12px 20px; }
+.help-body { display: grid; grid-template-columns: 1fr 1.2fr; gap: 24px; padding: 14px 20px; overflow: auto; }
+.help-body h3 { margin: 0 0 8px; font-size: 15px; }
+.help-body ol { margin: 0; padding-left: 21px; }
+.help-body li + li { margin-top: 8px; }
+.help-body table { border-collapse: collapse; font-size: 13px; width: 100%; }
+.help-body td { padding: 4px; border-bottom: 1px solid var(--line); }
+.help-body td:first-child { font-weight: 600; white-space: nowrap; }
+#help-version { border-top: 1px solid var(--line); padding: 9px 20px; color: var(--muted); font-size: 12px; }
+@media (max-width: 800px) { .help-body { grid-template-columns: 1fr; gap: 16px; } }

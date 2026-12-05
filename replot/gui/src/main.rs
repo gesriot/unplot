@@ -282,7 +282,17 @@ fn run() -> Result<()> {
         .context("Не удалось запустить отрисовку")?;
     #[cfg(target_os = "macos")]
     let _menu = app_menu(events.create_proxy()).context("Не удалось создать меню")?;
-    let window = WindowBuilder::new()
+    let builder = WindowBuilder::new();
+    #[cfg(all(windows, target_env = "msvc"))]
+    let builder = {
+        use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+        let icon = tao::window::Icon::from_resource(1, None)
+            .context("Не удалось загрузить значок окна")?;
+        builder
+            .with_window_icon(Some(icon.clone()))
+            .with_taskbar_icon(Some(icon))
+    };
+    let window = builder
         .with_title("Replot")
         .with_inner_size(LogicalSize::new(1120, 720))
         .with_min_inner_size(LogicalSize::new(760, 480))
@@ -303,7 +313,9 @@ fn run() -> Result<()> {
     let builder = WebViewBuilder::new();
     let html = include_str!("ui.html")
         .replace("/* STYLE */", include_str!("ui.css"))
-        .replace("/* SCRIPT */", include_str!("ui.js"));
+        .replace("/* SCRIPT */", include_str!("ui.js"))
+        .replace("/* SHORTCUTS */", include_str!("shortcuts.js"))
+        .replace("{{version}}", env!("CARGO_PKG_VERSION"));
     let png = Rc::new(RefCell::new(None::<Preview>));
     let served = Rc::clone(&png);
     let webview = builder
@@ -313,6 +325,13 @@ fn run() -> Result<()> {
                     200,
                     "text/html; charset=utf-8",
                     html.as_bytes().to_vec().into(),
+                ),
+                "/logo.png" => (
+                    200,
+                    "image/png",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"))
+                        .as_slice()
+                        .into(),
                 ),
                 path => match served.borrow().as_ref() {
                     Some(p) if p.url == path => (200, "image/png", p.bytes.clone().into()),

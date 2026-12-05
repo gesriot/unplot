@@ -6,6 +6,7 @@
   <title>Unplot</title>
   <link rel="stylesheet" href="ui.css">
   <script defer src="ui.js"></script>
+  <script defer src="axes.js"></script>
 </head>
 <body>
   <header>
@@ -17,6 +18,7 @@
   <main>
     <div id="stage">
       <canvas tabindex="0" aria-label="Просмотр картинки"></canvas>
+      <canvas id="overlay" aria-hidden="true"></canvas>
       <section id="empty">
         <h2>Перетащите картинку с графиком</h2>
         <p>или вставьте из буфера обмена (<span id="paste-key"></span>)</p>
@@ -29,6 +31,17 @@
     <footer><span id="position">X –　 Y –</span><span id="status-scale">–</span></footer>
   </main>
   <aside>
+    <section id="axes" aria-labelledby="axes-title">
+      <div class="heading"><h2 id="axes-title">1 Оси</h2><span id="progress"></span></div>
+      <p id="instruction" aria-live="polite">Откройте картинку, чтобы задать оси.</p>
+      <div id="fields" hidden></div>
+      <div id="axis-controls" hidden>
+        <div class="scales"><label><input type="checkbox" id="log-x"> лог. X</label>
+          <label><input type="checkbox" id="log-y"> лог. Y</label></div>
+        <div class="history"><button id="resume" hidden>Продолжить</button>
+          <button id="undo" disabled>Отменить</button><button id="redo" disabled>Повторить</button></div>
+      </div>
+    </section>
     <h2>Картинка</h2>
     <dl>
       <dt>Имя</dt><dd id="name">–</dd>

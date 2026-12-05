@@ -9,10 +9,11 @@ let picture = null;
 let latest = 0;
 let scale = 1, left = 0, topOffset = 0;
 let cursor = null, drag = null, gestureScale = null;
+let activePointer = -1;
 let spaceDown = false, fitted = false;
 
 function send(command) {
-  window.ipc.postMessage(JSON.stringify(command));
+  window.ipc.postMessage(JSON.stringify(typeof command === "string" ? {cmd: command} : command));
 }
 
 byId("paste-key").textContent = window.isMac ? "⌘V" : "Ctrl+V";
@@ -25,7 +26,9 @@ byId("fit").onclick = fit;
 byId("actual").onclick = () => zoom(1, center());
 
 function receive(message) {
-  if ("hover" in message) {
+  if ("checked" in message || "cursor" in message) {
+    axesReply(message);
+  } else if ("hover" in message) {
     byId("stage").classList.toggle("hover", message.hover);
   } else if ("loading" in message) {
     latest = message.loading;
@@ -40,6 +43,7 @@ function receive(message) {
     next.onload = () => {
       if (message.id !== latest) return;
       picture = next;
+      resetAxes();
       document.title = "Unplot – " + message.name;
       byId("filename").textContent = byId("name").textContent = message.name;
       byId("size").textContent = next.naturalWidth + " × " + next.naturalHeight + " пкс";
@@ -65,11 +69,12 @@ function center() {
 }
 
 function coordinates() {
+  if (scheduleAxes()) return;
   let label = "X –　 Y –";
   if (picture && cursor) {
     const x = (cursor.x - left) / scale, y = (cursor.y - topOffset) / scale;
     if (x >= 0 && x < picture.naturalWidth && y >= 0 && y < picture.naturalHeight) {
-      label = "X " + decimal.format(x) + "　 Y " + decimal.format(y);
+      label = "X " + decimal.format(x) + "　 Y " + decimal.format(y) + " пкс";
     }
   }
   byId("position").textContent = label;
@@ -156,9 +161,15 @@ canvas.addEventListener("gestureend", event => {
 });
 
 canvas.onpointerdown = event => {
+  if (!event.isPrimary) return;
+  activePointer = event.pointerId;
   cursor = position(event);
   coordinates();
-  if (!picture || !(event.button === 1 || (event.button === 0 && spaceDown))) return;
+  if (!picture) return;
+  if (!(event.button === 1 || (event.button === 0 && spaceDown))) {
+    if (event.button === 0) markDown(event);
+    return;
+  }
   event.preventDefault();
   drag = cursor;
   canvas.setPointerCapture(event.pointerId);
@@ -170,27 +181,48 @@ canvas.onpointermove = event => {
     pan(cursor.x - drag.x, cursor.y - drag.y);
     drag = cursor;
   } else {
+    markMove();
     coordinates();
   }
 };
+canvas.onpointerup = event => markUp(event);
 canvas.onlostpointercapture = () => {
   drag = null;
+  cancelMarkDrag();
+  requestOverlay();
   canvas.classList.remove("dragging");
 };
-canvas.onpointerleave = () => { cursor = null; coordinates(); };
+canvas.onpointerleave = () => { if (!canvas.hasPointerCapture(activePointer)) { cursor = null; coordinates(); } };
 canvas.onauxclick = event => { if (event.button === 1) event.preventDefault(); };
 
 function setSpace(down) {
   spaceDown = down;
   canvas.classList.toggle("pan", down);
+  requestOverlay();
 }
 window.addEventListener("blur", () => {
   setSpace(false);
+  cancelMarkDrag();
   gestureScale = null;
 });
 window.addEventListener("keyup", event => { if (event.code === "Space") setSpace(false); });
 window.addEventListener("keydown", event => {
+  if (event.isComposing) return;
+  if (event.key === "Escape" && picture) { event.preventDefault(); escapeAxes(); return; }
   const modifier = window.isMac ? event.metaKey : event.ctrlKey;
+  if (event.target.matches('input[type="text"]') && !(modifier && event.code === "KeyO")) {
+    // A standalone macOS webview has no Edit menu to invoke the text undo manager.
+    if (window.isMac && modifier && !event.altKey && event.code === "KeyZ") {
+      event.preventDefault();
+      document.execCommand(event.shiftKey ? "redo" : "undo");
+    }
+    return;
+  }
+  if (modifier && !event.altKey && (event.code === "KeyZ" || (!window.isMac && event.code === "KeyY"))) {
+    event.preventDefault();
+    changeHistory(event.shiftKey || event.code === "KeyY" ? 1 : -1);
+    return;
+  }
   if (modifier && !event.altKey && !event.shiftKey && ["KeyO", "KeyV"].includes(event.code)) {
     event.preventDefault();
     if (!event.repeat) send(event.code === "KeyO" ? "open" : "paste");
@@ -203,7 +235,7 @@ window.addEventListener("keydown", event => {
     case "0": fit(); break;
     case "1": zoom(1); break;
     case " ":
-      if (event.target.closest("button") && !cursor) return;
+      if (event.target.closest("button, input")) return;
       setSpace(true); break;
     default: return;
   }

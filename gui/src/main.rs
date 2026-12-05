@@ -1,5 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod axes;
+
+use axes::{Axes, Message};
 use std::{borrow::Cow, cell::RefCell, path::PathBuf, process::ExitCode, rc::Rc, thread};
 
 use anyhow::{Context, Result};
@@ -58,7 +61,7 @@ fn read_image(source: Source) -> Result<(String, Vec<u8>)> {
 }
 
 enum Action {
-    Pick,
+    Window(Message),
     Load(Source),
     Hover(bool),
     Finished(u64, Result<(String, Vec<u8>)>),
@@ -72,9 +75,42 @@ fn error_dialog(message: &str) {
         .show();
 }
 
+// Without an Edit menu, WebKit on macOS ignores Cmd+X, Cmd+C, Cmd+V and Cmd+A in text fields.
+// The page sees these keys first, so the window's own shortcuts still win.
+#[cfg(target_os = "macos")]
+fn app_menu() -> Result<muda::Menu> {
+    use muda::{Menu, PredefinedMenuItem as Item, Submenu};
+    let app = Submenu::with_items(
+        "Unplot",
+        true,
+        &[
+            &Item::hide(Some("Скрыть Unplot")),
+            &Item::hide_others(Some("Скрыть остальные")),
+            &Item::separator(),
+            &Item::quit(Some("Завершить Unplot")),
+        ],
+    )?;
+    let edit = Submenu::with_items(
+        "Правка",
+        true,
+        &[
+            &Item::cut(Some("Вырезать")),
+            &Item::copy(Some("Скопировать")),
+            &Item::paste(Some("Вставить")),
+            &Item::select_all(Some("Выбрать все")),
+        ],
+    )?;
+    let menu = Menu::with_items(&[&app, &edit])?;
+    menu.init_for_nsapp();
+    Ok(menu)
+}
+
 fn run() -> Result<()> {
     let events = EventLoopBuilder::<Action>::with_user_event().build();
     let proxy = events.create_proxy();
+    // The event loop never returns, so the menu stays alive with the application.
+    #[cfg(target_os = "macos")]
+    let _menu = app_menu().context("Не удалось создать меню")?;
     let window = Rc::new(
         WindowBuilder::new()
             .with_title("Unplot")
@@ -109,6 +145,10 @@ fn run() -> Result<()> {
                     include_str!("ui.html").as_bytes().into(),
                 ),
                 "/ui.css" => ("text/css", include_str!("ui.css").as_bytes().into()),
+                "/axes.js" => (
+                    "text/javascript; charset=utf-8",
+                    include_str!("axes.js").as_bytes().into(),
+                ),
                 "/ui.js" => (
                     "text/javascript; charset=utf-8",
                     include_str!("ui.js").as_bytes().into(),
@@ -132,16 +172,11 @@ fn run() -> Result<()> {
         .with_url("unplot://localhost/")
         .with_initialization_script(format!("window.isMac = {};", cfg!(target_os = "macos")))
         .with_document_title_changed_handler(move |title| title_window.set_title(&title))
-        .with_ipc_handler(move |req| {
-            let action = match serde_json::from_str::<String>(req.body()).as_deref() {
-                Ok("open") => Action::Pick,
-                Ok("paste") => Action::Load(Source::Clipboard),
-                _ => {
-                    eprintln!("Неизвестная команда окна");
-                    return;
-                }
-            };
-            let _ = ipc.send_event(action);
+        .with_ipc_handler(move |req| match serde_json::from_str(req.body()) {
+            Ok(message) => {
+                let _ = ipc.send_event(Action::Window(message));
+            }
+            Err(err) => eprintln!("Неверное сообщение окна: {err}"),
         })
         .with_drag_drop_handler(move |event| {
             match event {
@@ -163,6 +198,7 @@ fn run() -> Result<()> {
         .build(&*window)
         .context("Не удалось запустить окно просмотра")?;
 
+    let mut axes = Axes::default();
     let mut latest = 0;
     events.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
@@ -177,7 +213,7 @@ fn run() -> Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => *flow = ControlFlow::Exit,
-            Event::UserEvent(Action::Pick) => {
+            Event::UserEvent(Action::Window(Message::Open)) => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Открыть картинку")
                     .add_filter(
@@ -188,6 +224,15 @@ fn run() -> Result<()> {
                 {
                     let _ = proxy.send_event(Action::Load(Source::File(path)));
                 }
+            }
+            Event::UserEvent(Action::Window(Message::Paste)) => {
+                let _ = proxy.send_event(Action::Load(Source::Clipboard));
+            }
+            Event::UserEvent(Action::Window(Message::Calibrate { revision, draft })) => {
+                notify(axes.update(revision, draft))
+            }
+            Event::UserEvent(Action::Window(Message::Cursor { revision, point })) => {
+                notify(axes.cursor(revision, point))
             }
             Event::UserEvent(Action::Hover(on)) => notify(json!({ "hover": on })),
             Event::UserEvent(Action::Load(source)) => {

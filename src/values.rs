@@ -10,6 +10,18 @@ pub enum Scale {
     Log,
 }
 
+impl Scale {
+    /// Validate a single entered mark before the other end of the axis is known.
+    pub fn validate_value(self, format: ValueFormat, value: f64) -> Result<(), Error> {
+        if self == Self::Log && (format != ValueFormat::Number || value <= 0.) {
+            return Err(Error::Values(
+                "Для логарифмической шкалы нужны положительные числа",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ValueFormat {
@@ -89,6 +101,9 @@ impl ValueFormat {
     /// Numeric values, seconds since midnight, or civil seconds since 1970-01-01.
     pub fn parse(input: &str) -> Result<(Self, f64), Error> {
         let s = input.trim();
+        if s.is_empty() {
+            return Err(Error::Values("Введите значение оси"));
+        }
         let value = if let Some((date, time)) = s.split_once(' ') {
             day_number(date)
                 .zip(clock(time))
@@ -172,7 +187,8 @@ fn log_ratio(a: f64, b: f64) -> f64 {
 }
 
 impl Axis {
-    fn new(input: &AxisInput, span: f64) -> Result<Self, Error> {
+    /// Build one calibrated axis from its two labels and length in image pixels.
+    pub fn new(input: &AxisInput, span: f64) -> Result<Self, Error> {
         let (format, start) = ValueFormat::parse(&input.values[0])?;
         let (last, mut end) = ValueFormat::parse(&input.values[1])?;
         if format != last {
@@ -181,16 +197,11 @@ impl Axis {
         if format == ValueFormat::Time && end < start {
             end += 86400.;
         }
+        input.scale.validate_value(format, start)?;
+        input.scale.validate_value(last, end)?;
         let delta = match input.scale {
             Scale::Linear => end - start,
-            Scale::Log if format == ValueFormat::Number && start > 0. && end > 0. => {
-                log_ratio(end, start)
-            }
-            Scale::Log => {
-                return Err(Error::Values(
-                    "Для логарифмической шкалы нужны положительные числа",
-                ));
-            }
+            Scale::Log => log_ratio(end, start),
         };
         if !span.is_finite() || span <= 0. || !delta.is_finite() || delta == 0. {
             return Err(Error::Values("У оси нулевой или недопустимый диапазон"));

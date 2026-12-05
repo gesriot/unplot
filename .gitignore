@@ -2,6 +2,7 @@
 .DS_Store
 /AGENTS.md
 /docs/PLAN.md
+/docs/PLAN-replot.md
 /docs/tasks/
 __pycache__/
 bench/.venv/

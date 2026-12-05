@@ -66,3 +66,9 @@ dd { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-n
 #error { padding: 10px; background: var(--panel); margin-bottom: 8px; border-left: 3px solid var(--err); }
 [aria-invalid="true"] { border-color: var(--err) !important; }
 @media (max-width: 840px) { header { gap: 8px; padding: 10px; } .history { padding-left: 7px; } main { padding: 12px; } }
+
+header { flex-wrap: wrap; }
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 22px; }
+dialog::backdrop { background: #0006; }
+dialog form { margin-top: 16px; display: flex; gap: 8px; }
+dialog .primary { color: var(--panel); background: var(--accent); }

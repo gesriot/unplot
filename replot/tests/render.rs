@@ -162,3 +162,39 @@ fn clock_range_after_midnight_matches_unwrapped_seconds() -> Result<()> {
     assert!(draw("00:00", "00:02")? == draw("86400", "86520")?);
     Ok(())
 }
+
+#[test]
+fn cli_graph_and_explicit_table_render_the_same_png() -> Result<()> {
+    use replot::{GraphFile, TableSource};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let text = "Значение X;Значение Y\n23:59;1,25\n00:01;2,5";
+    let chart = Chart {
+        x_range: Some([86340., 86460.]),
+        frame: true,
+        title: "Ночь".into(),
+        ..Chart::small_report()
+    };
+    let graph = dir.join("ночь.replot.json");
+    let table = GraphFile::save(&graph, &TableSource::Text(text.into()), &chart)?;
+    let reference = render_png(&read_table(text)?, &chart)?;
+    let out = dir.join("result.png");
+    for args in [
+        vec![graph.as_os_str()],
+        vec![table.as_os_str(), "--chart".as_ref(), graph.as_os_str()],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_replot"))
+            .args(args)
+            .arg("-o")
+            .arg(&out)
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(fs::read(&out)? == reference);
+    }
+    Ok(())
+}

@@ -1,18 +1,20 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod clipboard;
+mod document;
 mod preview;
+mod style;
 
 use anyhow::{Context, Result};
+use document::{Document, Input};
 use preview::{Edit, Job, Preview};
-use replot::{Chart, ChartError, Table, read_table, save_png};
+use replot::{Chart, ChartError, TimeMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     cell::RefCell,
-    fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     rc::Rc,
     sync::{Arc, mpsc},
@@ -31,6 +33,11 @@ use wry::{DragDropEvent, WebViewBuilder};
 enum Command {
     Ready,
     Open,
+    Startup,
+    Proceed,
+    Cancel,
+    Save { url: String, save_as: bool },
+    Style { url: String, reset: bool },
     Paste { text: Option<String> },
     Edit(Box<Edit>),
     Export { url: String, copy: bool },
@@ -38,13 +45,26 @@ enum Command {
 enum Action {
     Command(Command),
     Drop(PathBuf),
+    Close,
     Hover(bool),
     Rendered(u64, u64, Box<Result<Preview, (String, ChartError)>>),
 }
 
 #[cfg(target_os = "macos")]
-fn app_menu() -> Result<muda::Menu> {
+fn app_menu(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<muda::Menu> {
+    use muda::accelerator::{Accelerator, Code, Modifiers};
     use muda::{Menu, PredefinedMenuItem as Item, Submenu};
+    let quit = muda::MenuItem::with_id(
+        "quit",
+        "Завершить Replot",
+        true,
+        Some(Accelerator::new(Modifiers::META, Code::KeyQ)),
+    );
+    muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: muda::MenuEvent| {
+        if event.id == "quit" {
+            let _ = proxy.send_event(Action::Close);
+        }
+    })));
     let app = Submenu::with_items(
         "Replot",
         true,
@@ -52,7 +72,7 @@ fn app_menu() -> Result<muda::Menu> {
             &Item::hide(Some("Скрыть Replot")),
             &Item::hide_others(Some("Скрыть остальные")),
             &Item::separator(),
-            &Item::quit(Some("Завершить Replot")),
+            &quit,
         ],
     )?;
     let edit = Submenu::with_items(
@@ -70,42 +90,14 @@ fn app_menu() -> Result<muda::Menu> {
     Ok(menu)
 }
 
-fn open_file(path: &Path) -> Result<Table> {
-    let text = fs::read_to_string(path).with_context(|| {
-        format!(
-            "Не удалось прочитать таблицу UTF-8 из файла {}",
-            path.display()
-        )
-    })?;
-    Ok(read_table(&text)?)
-}
-
-fn save(window: &Window, source: Option<&Path>, preview: &Preview) -> Result<Option<Value>> {
-    let name = source
-        .and_then(Path::file_stem)
-        .map(|s| s.to_string_lossy())
-        .unwrap_or("График".into());
-    let mut dialog = rfd::FileDialog::new()
-        .set_parent(window)
-        .set_title("Сохранить PNG")
-        .set_file_name(format!("{name}.png"))
-        .add_filter("Изображение PNG", &["png"]);
-    if let Some(dir) = source.and_then(Path::parent) {
-        dialog = dialog.set_directory(dir);
-    }
-    let Some(path) = dialog.save_file() else {
-        return Ok(None);
-    };
-    save_png(&path, source, &preview.bytes)
-        .with_context(|| format!("Не удалось сохранить {}", path.display()))?;
-    Ok(Some(
-        json!({"status":format!("График сохранён: {}", path.display())}),
-    ))
+enum Pending {
+    Open(Input),
+    Close,
 }
 
 struct Editor {
-    table: Option<Arc<Table>>,
-    source: Option<PathBuf>,
+    current: Option<Document>,
+    pending: Option<Pending>,
     document: u64,
     revision: u64,
     png: Rc<RefCell<Option<Preview>>>,
@@ -114,27 +106,54 @@ struct Editor {
 
 impl Editor {
     fn handle(&mut self, action: Action, window: &Window) -> Result<Option<Value>> {
-        let (path, new_table) = match action {
+        let intent = match action {
             Action::Command(Command::Ready) => {
                 return Ok(Some(json!({"presets":{
                     "report": Chart::default(), "small": Chart::small_report(), "slide": Chart::slide()
                 }})));
             }
+            Action::Command(Command::Startup) => {
+                let Some(input) = document::startup()? else {
+                    return Ok(None);
+                };
+                Pending::Open(input)
+            }
             Action::Command(Command::Open) => {
                 let Some(path) = rfd::FileDialog::new()
                     .set_parent(window)
-                    .set_title("Открыть таблицу")
-                    .add_filter("Таблицы", &["csv", "tsv", "txt"])
+                    .set_title("Открыть таблицу или график")
+                    .add_filter("Таблицы и графики", &["csv", "tsv", "txt", "json"])
                     .pick_file()
                 else {
                     return Ok(None);
                 };
-                let t = open_file(&path)?;
-                (Some(path), t)
+                Pending::Open(Input::File(path))
             }
-            Action::Drop(path) => {
-                let t = open_file(&path)?;
-                (Some(path), t)
+            Action::Drop(path) => Pending::Open(Input::File(path)),
+            Action::Close => Pending::Close,
+            Action::Command(Command::Cancel) => {
+                self.pending = None;
+                return Ok(None);
+            }
+            Action::Command(Command::Proceed) => {
+                let Some(Pending::Open(input)) = self.pending.take() else {
+                    return Ok(None);
+                };
+                let (doc, chart) = Document::open(input)?;
+                let rows = doc.table.info()?;
+                let xf = if chart.time_x == TimeMode::Clock {
+                    doc.table.x_format
+                } else {
+                    unplot::ValueFormat::Number
+                };
+                let msg = json!({"opened":self.document+1,"name":doc.name,"rows":rows,"chart":chart,
+                    "xBounds":document::range_text(chart.x_range,xf)?, "yBounds":document::range_text(chart.y_range,doc.table.y_format)?,
+                    "temporary":doc.temporary(),"temporal":doc.table.x_format != unplot::ValueFormat::Number});
+                self.current = Some(doc);
+                self.document += 1;
+                self.revision = 0;
+                self.png.replace(None);
+                return Ok(Some(msg));
             }
             Action::Command(Command::Paste { text }) => {
                 let text = match text {
@@ -144,18 +163,49 @@ impl Editor {
                         .get_text()
                         .context("В буфере обмена нет текста таблицы")?,
                 };
-                (None, read_table(&text)?)
+                Pending::Open(Input::Text {
+                    text,
+                    name: "График".into(),
+                })
+            }
+            Action::Command(Command::Save { url, save_as }) => {
+                let image = self.png.borrow();
+                let chart = &image
+                    .as_ref()
+                    .filter(|p| p.url == url)
+                    .context("Дождитесь обновления графика")?
+                    .chart;
+                let doc = self.current.as_mut().context("Откройте таблицу")?;
+                let saved = doc.save_graph(window, chart, save_as)?;
+                return Ok(Some(json!({"saved":saved,"name":doc.name})));
+            }
+            Action::Command(Command::Style { url, reset }) => {
+                let image = self.png.borrow();
+                let builtin = Chart::default();
+                let chart = if reset {
+                    &builtin
+                } else {
+                    &image
+                        .as_ref()
+                        .filter(|p| p.url == url)
+                        .context("Дождитесь обновления графика")?
+                        .chart
+                };
+                style::save(style::path().as_deref(), chart)?;
+                return Ok(Some(
+                    json!({"resetStyle":reset,"status":if reset {"Встроенный стиль восстановлен"} else {"Стиль сохранён"}}),
+                ));
             }
             Action::Hover(on) => return Ok(Some(json!({"hover":on}))),
             Action::Command(Command::Edit(edit)) => {
                 if edit.document == self.document
                     && edit.revision > self.revision
-                    && let Some(t) = &self.table
+                    && let Some(doc) = &self.current
                 {
                     self.revision = edit.revision;
                     self.sender
                         .send(Job {
-                            table: Arc::clone(t),
+                            table: Arc::clone(&doc.table),
                             edit: *edit,
                         })
                         .ok()
@@ -186,27 +236,24 @@ impl Editor {
                     .filter(|p| p.url == url)
                     .context("Дождитесь обновления графика")?;
                 if !copy {
-                    return save(window, self.source.as_deref(), p);
+                    return Ok(self
+                        .current
+                        .as_ref()
+                        .context("Откройте таблицу")?
+                        .save_png(window, &p.bytes)?
+                        .map(
+                            |path| json!({"status":format!("График сохранён: {}",path.display())}),
+                        ));
                 }
                 clipboard::copy(window, p)?;
                 return Ok(Some(json!({"status":"Картинка скопирована"})));
             }
         };
-        let name = path
-            .as_deref()
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy())
-            .unwrap_or("Таблица из буфера".into());
-        let rows = new_table.info()?;
-        self.document += 1;
-        self.revision = 0;
-        let msg = json!({"opened":self.document,"name":name,"rows":rows,
-                "temporal":new_table.x_format != unplot::ValueFormat::Number});
-        window.set_title(&name);
-        self.png.replace(None);
-        self.table = Some(Arc::new(new_table));
-        self.source = path;
-        Ok(Some(msg))
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        self.pending = Some(intent);
+        Ok(Some(json!({"guard":true})))
     }
 }
 
@@ -234,13 +281,15 @@ fn run() -> Result<()> {
         })
         .context("Не удалось запустить отрисовку")?;
     #[cfg(target_os = "macos")]
-    let _menu = app_menu().context("Не удалось создать меню")?;
+    let _menu = app_menu(events.create_proxy()).context("Не удалось создать меню")?;
     let window = WindowBuilder::new()
         .with_title("Replot")
         .with_inner_size(LogicalSize::new(1120, 720))
         .with_min_inner_size(LogicalSize::new(760, 480))
         .build(&events)
         .context("Не удалось создать окно")?;
+    let window = Rc::new(window);
+    let title_window = Rc::clone(&window);
     #[cfg(windows)]
     let mut context = wry::WebContext::new(Some(
         std::env::var_os("LOCALAPPDATA")
@@ -279,6 +328,7 @@ fn run() -> Result<()> {
         })
         .with_url("replot://localhost/")
         .with_initialization_script(format!("window.isMac = {}", cfg!(target_os = "macos")))
+        .with_document_title_changed_handler(move |title| title_window.set_title(&title))
         .with_ipc_handler(move |request| match serde_json::from_str(request.body()) {
             Ok(command) => {
                 let _ = ipc.send_event(Action::Command(command));
@@ -303,11 +353,11 @@ fn run() -> Result<()> {
             }
             true
         })
-        .build(&window)
+        .build(window.as_ref())
         .context("Не удалось открыть окно просмотра")?;
     let mut editor = Editor {
-        table: None,
-        source: None,
+        current: None,
+        pending: None,
         document: 0,
         revision: 0,
         png,
@@ -319,7 +369,10 @@ fn run() -> Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => {
+            } => Action::Close,
+            Event::UserEvent(Action::Command(Command::Proceed))
+                if matches!(editor.pending, Some(Pending::Close)) =>
+            {
                 *flow = ControlFlow::Exit;
                 return;
             }
@@ -330,7 +383,7 @@ fn run() -> Result<()> {
         let message = match result {
             Ok(Some(m)) => m,
             Ok(None) => return,
-            Err(e) => json!({"error":format!("{e:#}")}),
+            Err(e) => json!({"error":e.to_string()}),
         };
         if let Err(e) = webview.evaluate_script(&format!("receive({message})")) {
             eprintln!("Не удалось обновить окно: {e}");

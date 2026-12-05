@@ -61,6 +61,7 @@ function tracePanel() {
     byId("count-label").textContent = result.mode === "steps" ? "Ступеней" : "Точек";
     byId("point-count").textContent = result.count;
   }
+  byId("replot").disabled = !result;
   byId("copy-table").disabled = byId("export-csv").disabled = !pendingTrace && !result;
 }
 
@@ -118,9 +119,11 @@ byId("show-trace").onchange = requestOverlay;
 byId("copy-table").onclick = () => requestTable(true);
 byId("export-csv").onclick = () => requestTable(false);
 
-function requestTable(tsv) {
+byId("replot").onclick = () => requestTable(true, true);
+
+function requestTable(tsv, replot = false) {
   if (!result && !pendingTrace) return;
-  waitingTable = {tsv, comma:byId("comma").checked, levels:byId("levels").checked};
+  waitingTable = {tsv, replot, comma:!replot && byId("comma").checked, levels:byId("levels").checked};
   if (result) exportReady();
   else { traceNote = "Подготовка таблицы…"; tracePanel(); }
 }

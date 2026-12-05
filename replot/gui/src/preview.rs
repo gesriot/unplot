@@ -50,10 +50,12 @@ impl Job {
                 (id, error)
             })
         };
-        chart.x_range = x_bounds.map(|p| range(p, "x", xf, bounds[0])).transpose()?;
-        chart.y_range = y_bounds
-            .map(|p| range(p, "y", self.table.y_format, bounds[1]))
-            .transpose()?;
+        if let Some(pair) = x_bounds {
+            chart.x_range = Some(range(pair, "x", xf, bounds[0])?);
+        }
+        if let Some(pair) = y_bounds {
+            chart.y_range = Some(range(pair, "y", self.table.y_format, bounds[1])?);
+        }
         let bytes = render_png(&self.table, &chart).map_err(|e| (field, e))?;
         Ok(Preview {
             url: format!("/plot/{document}-{revision}.png"),

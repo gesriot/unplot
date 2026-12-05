@@ -40,6 +40,8 @@ pub(crate) enum Message {
         tsv: bool,
         comma: bool,
         levels: bool,
+        #[serde(default)]
+        replot: bool,
     },
     Calibrate {
         revision: u64,

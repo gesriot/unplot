@@ -4,6 +4,7 @@ mod axes;
 mod document;
 mod live;
 mod preferences;
+mod replot;
 
 use axes::{Axes, Message};
 use document::{Document, name};
@@ -400,7 +401,13 @@ fn run() -> Result<()> {
                     .and_then(|(im, bg)| unplot::sample_line_color(im, point, *bg));
                 notify(json!({"picked": revision, "color": color}));
             }
-            Event::UserEvent(Action::Window(Message::Export { revision, tsv, comma, levels })) => {
+            Event::UserEvent(Action::Window(Message::Export {
+                revision,
+                tsv,
+                comma,
+                levels,
+                replot,
+            })) => {
                 let options = unplot::ExportOptions {
                     tsv,
                     decimal_comma: comma,
@@ -412,7 +419,19 @@ fn run() -> Result<()> {
                     .zip(document.as_ref())
                     .filter(|_| revision == queue.revision)
                     .context("Дождитесь текущего результата")
-                    .and_then(|(view, doc)| view.export(doc, options));
+                    .and_then(|(view, doc)| {
+                        if replot {
+                            let table = view.table(options)?;
+                            let name = doc
+                                .image
+                                .as_deref()
+                                .unwrap_or(std::path::Path::new("График.png"));
+                            replot::launch(&table, name)?;
+                            Ok(Some("График открыт в Replot"))
+                        } else {
+                            view.export(doc, options)
+                        }
+                    });
                 match result {
                     Ok(note) => notify(json!({"exported": revision, "note":note})),
                     Err(e) => notify(json!({"exported": revision, "reason": e.to_string()})),

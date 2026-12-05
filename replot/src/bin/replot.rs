@@ -1,5 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use replot::{Chart, Family, TimeMode, parse_range, read_table, render_png, save_png};
+use replot::{
+    Chart, Family, GraphFile, TimeMode, is_graph_file, parse_range, read_table, render_png,
+    save_png,
+};
+use serde_json::{Map, json};
 use std::{
     env,
     ffi::OsString,
@@ -11,6 +15,8 @@ use std::{
 use unplot::ValueFormat;
 
 const USAGE: &str = "Использование: replot ТАБЛИЦА --info или replot ТАБЛИЦА -o ФАЙЛ.png
+  replot ГРАФИК.replot.json -o ФАЙЛ.png
+  replot ТАБЛИЦА --chart ГРАФИК.replot.json -o ФАЙЛ.png
 Вместо пути к таблице укажите - для чтения из стандартного ввода.
   --preset report|small|slide       Размер отчёта 16 × 10, 8 × 6 см или слайда
   --size ШИРИНА ВЫСОТА --dpi DPI   Размер в пикселях и разрешение
@@ -26,7 +32,8 @@ const USAGE: &str = "Использование: replot ТАБЛИЦА --info и
 
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let mut chart = Chart::default();
+    let mut settings = Map::new();
+    let mut chart_file = None;
     let (mut path, mut output) = (None, None);
     let (mut size, mut dpi, mut font_pt, mut line_pt) = (None, None, None, None);
     let (mut x_range, mut y_range) = (None, None);
@@ -57,6 +64,10 @@ fn run() -> Result<()> {
                 ensure!(output.is_none(), "Укажите один выходной файл");
                 output = Some(PathBuf::from(next()?));
             }
+            Some("--chart") => {
+                ensure!(chart_file.is_none(), "Укажите один файл настроек графика");
+                chart_file = Some(PathBuf::from(next()?));
+            }
             Some("--preset") => {
                 let preset = match string()?.as_str() {
                     "report" => Chart::default(),
@@ -64,19 +75,10 @@ fn run() -> Result<()> {
                     "slide" => Chart::slide(),
                     _ => bail!("Неизвестная заготовка размера"),
                 };
-                (
-                    chart.width,
-                    chart.height,
-                    chart.dpi,
-                    chart.font_pt,
-                    chart.line_pt,
-                ) = (
-                    preset.width,
-                    preset.height,
-                    preset.dpi,
-                    preset.font_pt,
-                    preset.line_pt,
-                );
+                let preset = serde_json::to_value(preset)?;
+                for key in ["width", "height", "dpi", "font_pt", "line_pt"] {
+                    settings.insert(key.into(), preset[key].clone());
+                }
             }
             Some("--size") => {
                 size = Some((
@@ -87,44 +89,63 @@ fn run() -> Result<()> {
             Some("--dpi") => dpi = Some(num()?),
             Some("--font-size") => font_pt = Some(num()?),
             Some("--line-width") => line_pt = Some(num()?),
-            Some("--title") => chart.title = string()?,
-            Some("--x-label") => chart.x_label = Some(string()?),
-            Some("--y-label") => chart.y_label = string()?,
+            Some("--title") => {
+                settings.insert("title".into(), json!(string()?));
+            }
+            Some("--x-label") => {
+                settings.insert("x_label".into(), json!(string()?));
+            }
+            Some("--y-label") => {
+                settings.insert("y_label".into(), json!(string()?));
+            }
             Some("--x-range") => x_range = Some([string()?, string()?]),
             Some("--y-range") => y_range = Some([string()?, string()?]),
-            Some("--log-x") => chart.log_x = true,
-            Some("--log-y") => chart.log_y = true,
-            Some("--grid") => chart.grid = true,
-            Some("--frame") => chart.frame = true,
+            Some("--log-x") => {
+                settings.insert("log_x".into(), json!(true));
+            }
+            Some("--log-y") => {
+                settings.insert("log_y".into(), json!(true));
+            }
+            Some("--grid") => {
+                settings.insert("grid".into(), json!(true));
+            }
+            Some("--frame") => {
+                settings.insert("frame".into(), json!(true));
+            }
             Some("--font") => {
-                chart.font = match string()?.as_str() {
+                let value = match string()?.as_str() {
                     "sans" => Family::Sans,
                     "serif" => Family::Serif,
                     _ => bail!("Неизвестная гарнитура"),
-                }
+                };
+                settings.insert("font".into(), json!(value));
             }
             Some("--time") => {
-                chart.time_x = match string()?.as_str() {
+                let value = match string()?.as_str() {
                     "clock" => TimeMode::Clock,
                     "seconds" => TimeMode::Seconds,
                     "minutes" => TimeMode::Minutes,
                     _ => bail!("Неизвестный способ отсчёта времени"),
-                }
+                };
+                settings.insert("time_x".into(), json!(value));
             }
             Some("--decimal") => {
-                chart.decimal_comma = match string()?.as_str() {
+                let value = match string()?.as_str() {
                     "comma" => true,
                     "dot" => false,
                     _ => bail!("Неизвестный десятичный знак"),
-                }
+                };
+                settings.insert("decimal_comma".into(), json!(value));
             }
             Some("--multiplier") => {
-                (chart.y_multiplier, chart.multiplier_in_label) = match string()?.as_str() {
+                let (enabled, label) = match string()?.as_str() {
                     "auto" => (true, false),
                     "label" => (true, true),
                     "off" => (false, false),
                     _ => bail!("Неизвестный режим множителя"),
-                }
+                };
+                settings.insert("y_multiplier".into(), json!(enabled));
+                settings.insert("multiplier_in_label".into(), json!(label));
             }
             Some("--color") => {
                 let s = string()?;
@@ -134,7 +155,7 @@ fn run() -> Result<()> {
                     "Укажите цвет в формате #RRGGBB"
                 );
                 let [_, r, g, b] = u32::from_str_radix(rgb, 16)?.to_be_bytes();
-                chart.color = [r, g, b];
+                settings.insert("color".into(), json!([r, g, b]));
             }
             _ => {
                 ensure!(
@@ -147,17 +168,33 @@ fn run() -> Result<()> {
     }
     ensure!(info || output.is_some(), "{USAGE}");
     let path = path.context(USAGE)?;
-    let text = if path == Path::new("-") {
+    let graph_input = is_graph_file(&path);
+    ensure!(
+        !(graph_input && chart_file.is_some()),
+        "Укажите таблицу для параметра --chart"
+    );
+    let graph_path = if graph_input {
+        Some(&path)
+    } else {
+        chart_file.as_ref()
+    };
+    let graph = graph_path.map(|p| GraphFile::read(p)).transpose()?;
+    let table_path = if let Some(g) = graph.as_ref().filter(|_| graph_input) {
+        g.table_path(&path)
+    } else {
+        path.clone()
+    };
+    let text = if table_path == Path::new("-") {
         let mut s = String::new();
         io::stdin()
             .read_to_string(&mut s)
             .context("Не удалось прочитать таблицу UTF-8 из стандартного ввода")?;
         s
     } else {
-        fs::read_to_string(&path).with_context(|| {
+        fs::read_to_string(&table_path).with_context(|| {
             format!(
                 "Не удалось прочитать таблицу UTF-8 из файла {}",
-                path.display()
+                table_path.display()
             )
         })?
     };
@@ -168,6 +205,20 @@ fn run() -> Result<()> {
         }
     }
     if let Some(output) = output {
+        if let Some(p) = graph_path
+            && output.exists()
+        {
+            ensure!(
+                output.canonicalize()? != p.canonicalize()?,
+                "Файл PNG совпадает с файлом графика"
+            );
+        }
+        let base = graph.map(|g| g.chart).unwrap_or_default();
+        let mut values = serde_json::to_value(base)?;
+        for (key, value) in settings {
+            values[key] = value;
+        }
+        let mut chart: Chart = serde_json::from_value(values)?;
         if let Some((w, h)) = size {
             (chart.width, chart.height) = (w, h);
         }
@@ -185,15 +236,19 @@ fn run() -> Result<()> {
         } else {
             ValueFormat::Number
         };
-        chart.x_range = x_range
-            .map(|v| parse_range([&v[0], &v[1]], xf, table.bounds()[0]))
-            .transpose()?;
-        chart.y_range = y_range
-            .map(|v| parse_range([&v[0], &v[1]], table.y_format, table.bounds()[1]))
-            .transpose()?;
+        if let Some(v) = x_range {
+            chart.x_range = Some(parse_range([&v[0], &v[1]], xf, table.bounds()[0])?);
+        }
+        if let Some(v) = y_range {
+            chart.y_range = Some(parse_range(
+                [&v[0], &v[1]],
+                table.y_format,
+                table.bounds()[1],
+            )?);
+        }
         save_png(
             &output,
-            (path != Path::new("-")).then_some(path.as_path()),
+            (table_path != Path::new("-")).then_some(table_path.as_path()),
             &render_png(&table, &chart)?,
         )
         .with_context(|| format!("Не удалось сохранить PNG {}", output.display()))?;
@@ -204,7 +259,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Ошибка: {err:#}");
+            eprintln!("Ошибка: {err}");
             ExitCode::FAILURE
         }
     }

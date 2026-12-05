@@ -12,6 +12,8 @@
     <div class="actions">
       <button id="open">Открыть…</button>
       <button id="paste">Вставить</button>
+      <button id="graph" disabled>Сохранить</button>
+      <button id="saveas" disabled>Сохранить как…</button>
     </div>
     <div class="actions history">
       <button id="undo" aria-label="Отменить" disabled>↶</button>
@@ -25,7 +27,7 @@
   <main>
     <section id="stage" aria-label="Просмотр">
       <img id="plot" alt="График по таблице" hidden>
-      <div id="prompt"><h2>Откройте таблицу Unplot</h2>
+      <div id="prompt"><h2>Откройте таблицу или график</h2>
         <p>Перетащите файл сюда или вставьте таблицу из буфера обмена.</p></div>
     </section>
     <footer><span id="dimensions"></span><span id="status" role="status"></span></footer>
@@ -55,6 +57,8 @@
         <label class="check"><input id="grid" type="checkbox">Сетка</label>
         <label class="check"><input id="frame" type="checkbox">Рамка со всех сторон</label>
         <label class="check"><input id="decimal_comma" type="checkbox">Десятичная запятая</label>
+        <button id="remember">Запомнить как стиль</button>
+        <button id="reset-style">Стиль по умолчанию</button>
       </div></details>
       <details><summary>Размер</summary><div class="fields">
         <label>Заготовка<select id="preset"><option value="report">Отчёт 16 × 10 см, 300 dpi</option><option value="small">Отчёт 8 × 6 см, 300 dpi</option><option value="slide">Слайд 1920 × 1080</option><option value="custom">Свой</option></select></label>
@@ -63,6 +67,14 @@
       </div></details>
     </fieldset>
   </aside>
+  <dialog id="unsaved" aria-labelledby="unsaved-title">
+    <h2 id="unsaved-title">Сохранить изменения?</h2>
+    <form method="dialog">
+      <button value="cancel" autofocus>Отмена</button>
+      <button value="discard">Не сохранять</button>
+      <button class="primary" value="save">Сохранить</button>
+    </form>
+  </dialog>
   <script>/* SCRIPT */</script>
 </body>
 </html>

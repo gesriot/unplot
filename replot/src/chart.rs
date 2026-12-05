@@ -108,6 +108,10 @@ impl Chart {
         }
     }
 
+    pub fn validate_for(&self, table: &Table) -> Result<(), ChartError> {
+        crate::layout::layout(table, self).map(|_| ())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ChartError> {
         if self.width == 0
             || self.height == 0

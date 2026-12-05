@@ -1,3 +1,4 @@
+mod area;
 mod baseline;
 mod color;
 mod direction;

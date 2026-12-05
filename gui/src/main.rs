@@ -308,7 +308,8 @@ fn run() -> Result<()> {
                 let _ = proxy.send_event(Action::Request(Intent::Load(Source::Clipboard)));
             }
             Event::UserEvent(Action::Window(Message::Calibrate { revision, draft })) => {
-                notify(axes.update(revision, draft))
+                let image = document.as_ref().map(|doc| doc.raster.as_ref());
+                notify(axes.update(revision, draft, image))
             }
             Event::UserEvent(Action::Window(Message::Cursor { revision, point })) => {
                 notify(axes.cursor(revision, point))

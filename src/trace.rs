@@ -197,11 +197,8 @@ fn trace_color(
         strong_threshold: params.strong_threshold * peak,
         ..*params
     };
-    let map = alpha_map(
-        region,
-        guides,
-        &Mixture::new(background, line_color, params.color_tolerance),
-    );
+    let mixture = Mixture::new(background, line_color, params.color_tolerance);
+    let map = alpha_map(region, guides, &mixture);
     let polygon = area.map(|p| lattice.to_axes(p));
     let [x, y] = origin.map(f64::from);
     let right = f64::from(region.xs.end);
@@ -314,7 +311,8 @@ fn trace_color(
     .into_iter()
     .map(|p| (p.points, p.band))
     .unzip();
-    let (quality, mask) = crate::quality::measure(&mask, first, &lattice, &parts, &filled);
+    let (mut quality, mask) = crate::quality::measure(&mask, first, &lattice, &parts, &filled);
+    quality.clipped = crate::quality::clipped(region.image, area, &parts, &mixture, width);
     Trace {
         lattice,
         bands,

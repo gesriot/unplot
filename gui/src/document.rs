@@ -147,7 +147,7 @@ impl Document {
 
     pub(crate) fn save(&mut self, path: &Path, draft: Draft, area: Option<Quad>) -> Result<()> {
         let mut project = self.project(draft, area)?;
-        let (_, _, effective) = project.resolve()?;
+        let (_, _, effective) = project.resolve(&self.raster)?;
         let effective = serde_json::to_value(effective)?;
         let base = serde_json::to_value(project.preset.settings())?;
         project

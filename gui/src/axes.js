@@ -119,7 +119,7 @@ function panel() {
   updateTitle();
   const ready = model.step === 3 && (checked?.ready || (!checked && moving?.preview));
   byId("area-controls").hidden = !ready;
-  byId("area-status").textContent = model.area ? "Область изменена" : "Область по умолчанию";
+  byId("area-status").textContent = model.area ? "Область изменена" : "Область по рамке графика";
   byId("reset-area").disabled = !model.area;
   byId("area-note").textContent = adjustedArea && model.area
     ? "Область проекта приведена к прямоугольнику вдоль осей."

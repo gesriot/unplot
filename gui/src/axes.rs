@@ -77,7 +77,12 @@ pub(crate) struct Axes {
 }
 
 impl Axes {
-    pub(crate) fn update(&mut self, revision: u64, draft: Draft) -> Value {
+    pub(crate) fn update(
+        &mut self,
+        revision: u64,
+        draft: Draft,
+        image: Option<&unplot::RgbImage>,
+    ) -> Value {
         let mut kinds = [None; 4];
         let mut labels: [Option<String>; 4] = Default::default();
         let mut errors: [Option<String>; 4] = Default::default();
@@ -123,7 +128,10 @@ impl Axes {
                 Err(e) => errors[3] = Some(e.to_string()),
             }
         }
-        let area = self.current.map(|(_, c)| c.search_area(2.));
+        let area = self
+            .current
+            .zip(image)
+            .map(|((_, c), image)| c.frame_area(image));
         let (area, area_error) = match area.transpose() {
             Ok(area) => (area, None),
             Err(e) => (None, Some(e.to_string())),
@@ -162,7 +170,7 @@ mod tests {
         else {
             bail!("expected calibration")
         };
-        Ok(axes.update(revision, draft))
+        Ok(axes.update(revision, draft, None))
     }
 
     #[test]
@@ -172,7 +180,7 @@ mod tests {
             "points": [[10.5,80.25],[100.75,79],null],
             "values": ["-0,5","","11:49",""],"scales": ["linear","log"]
         }))?;
-        let result = axes.update(1, draft);
+        let result = axes.update(1, draft, None);
         assert_eq!(result["labels"][0], "-0,5");
         assert_eq!(result["errors"][1], "Введите значение оси");
         assert_eq!(result["errors"][2], "У начала и конца оси разные форматы");
@@ -187,7 +195,7 @@ mod tests {
             let draft = serde_json::from_value(json!({
                 "points": [[0,0],x,[40,0]], "values": ["1","1","10","10"], "scales": ["log","linear"]
             }))?;
-            let result = Axes::default().update(7, draft);
+            let result = Axes::default().update(7, draft, None);
             assert_eq!(result["ready"], false);
             assert!(result["errors"][2].is_string() || result["errors"][3].is_string());
         }

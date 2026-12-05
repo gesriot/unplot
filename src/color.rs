@@ -80,16 +80,28 @@ impl Mixture {
     }
 
     pub(crate) fn alpha(&self, pixel: [u8; 3]) -> f32 {
+        self.membership(pixel, f32::INFINITY).0
+    }
+
+    /// Membership and strength along the background-to-stroke color segment.
+    /// For an exterior pixel the segment ends at the strongest observed interior ink.
+    pub(crate) fn membership(&self, pixel: [u8; 3], limit: f32) -> (f32, f32) {
         let d: [f32; 3] = std::array::from_fn(|i| f32::from(pixel[i]) - self.background[i]);
         let dot: f32 = (0..3).map(|i| d[i] * self.direction[i]).sum();
         if dot <= 0. {
-            return 0.;
+            return (0., 0.);
         }
         // A pale measured core can have darker pixels of the same hue at a
         // bend. Saturate membership without treating that extra ink as off-hue.
         let a = dot / self.norm2;
-        let residual2: f32 = (0..3).map(|i| (d[i] - a * self.direction[i]).powi(2)).sum();
-        a.min(1.) * (-(residual2.sqrt() / self.tolerance).powi(2)).exp()
+        let projection = a.min(limit);
+        let residual2: f32 = (0..3)
+            .map(|i| (d[i] - projection * self.direction[i]).powi(2))
+            .sum();
+        (
+            a.min(1.) * (-(residual2.sqrt() / self.tolerance).powi(2)).exp(),
+            a,
+        )
     }
 }
 

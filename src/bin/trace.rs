@@ -57,7 +57,9 @@ fn run() -> Result<()> {
     let start = Instant::now();
     let project = Project::read(&path)
         .with_context(|| format!("Не удалось открыть проект {}", path.display()))?;
-    let (c, area, mut s) = project.resolve()?;
+    let image_path = path.with_file_name(&project.image);
+    let image = unplot::load(&image_path)?;
+    let (c, area, mut s) = project.resolve(&image)?;
     if let Some(v) = view {
         s.output = match (v, s.output) {
             (OutputMode::Simplified(_), OutputMode::Simplified(t)) => OutputMode::Simplified(t),
@@ -66,8 +68,6 @@ fn run() -> Result<()> {
     } else if options.steps_table {
         s.output = OutputMode::Steps;
     }
-    let image_path = path.with_file_name(&project.image);
-    let image = unplot::load(&image_path)?;
     let read = start.elapsed();
     let image = if project.erase.is_empty() {
         image

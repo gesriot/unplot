@@ -7,6 +7,8 @@ type Point = [f64; 2];
 #[derive(Debug, Default, Clone, Copy)]
 #[non_exhaustive]
 pub struct TraceQuality {
+    /// A continuation outside each edge, in the boundary order of the supplied quadrilateral.
+    pub clipped: [bool; 4],
     pub coverage: f64,
     pub hit: f64,
     pub parts: usize,
@@ -126,6 +128,7 @@ pub(crate) fn measure(
         .sum();
     (
         TraceQuality {
+            clipped: [false; 4],
             coverage,
             hit,
             parts: parts.len(),
@@ -135,6 +138,95 @@ pub(crate) fn measure(
         },
         runs,
     )
+}
+
+// Follow connected stroke pixels through the boundary. The narrow entrance
+// prevents a parallel frame from carrying the search to an unrelated tick.
+pub(crate) fn clipped(
+    image: &crate::RgbImage,
+    area: &[Point; 4],
+    parts: &[Vec<Point>],
+    mixture: &crate::color::Mixture,
+    width: f64,
+) -> [bool; 4] {
+    const RADIUS: i32 = 24;
+    std::array::from_fn(|i| {
+        let [a, b] = [area[i], area[(i + 1) % 4]];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let length = dx.hypot(dy);
+        let side = |p: Point| ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / length;
+        let outward = -side(area[(i + 2) % 4]).signum();
+        let entrance = 2. + width.min(4.) / 2.;
+        parts.iter().any(|part| {
+            part.iter().enumerate().any(|(j, &p)| {
+                let level = outward * side(p);
+                if level.abs() > entrance {
+                    return false;
+                }
+                // A clipped peak can turn back into the same polyline.
+                if j > 0
+                    && j + 1 < part.len()
+                    && (outward * side(part[j - 1]) >= level || outward * side(part[j + 1]) > level)
+                {
+                    return false;
+                }
+                let center = p.map(|x| x.floor() as i64);
+                let mut peak = 1_f32;
+                for x in center[0] - 3..=center[0] + 3 {
+                    for y in center[1] - 3..=center[1] + 3 {
+                        if outward * side([x as f64 + 0.5, y as f64 + 0.5]) < -0.5
+                            && let Some(rgb) = image.get_pixel_checked(x as u32, y as u32)
+                        {
+                            let (alpha, strength) = mixture.membership(rgb.0, f32::INFINITY);
+                            if alpha >= 0.5 {
+                                peak = peak.max(strength);
+                            }
+                        }
+                    }
+                }
+                let mut visited = [[false; (2 * RADIUS + 1) as usize]; (2 * RADIUS + 1) as usize];
+                let mut frontier = vec![(0i32, 0i32)];
+                while let Some((x, y)) = frontier.pop() {
+                    if x.abs() > RADIUS || y.abs() > RADIUS {
+                        continue;
+                    }
+                    let seen = &mut visited[(y + RADIUS) as usize][(x + RADIUS) as usize];
+                    if *seen {
+                        continue;
+                    }
+                    *seen = true;
+                    let col = center[0] + i64::from(x);
+                    let row = center[1] + i64::from(y);
+                    let Some(rgb) = image.get_pixel_checked(col as u32, row as u32) else {
+                        continue;
+                    };
+                    let distance = outward * side([col as f64 + 0.5, row as f64 + 0.5]);
+                    if distance < -entrance - 1.
+                        || (distance < 2.
+                            && (dx * f64::from(x) + dy * f64::from(y)).abs() > length * entrance)
+                    {
+                        continue;
+                    }
+                    if mixture.membership(rgb.0, peak).0 < 0.35 {
+                        if (x, y) == (0, 0) {
+                            frontier.extend([(-1, 0), (1, 0), (0, -1), (0, 1)]);
+                        }
+                        continue;
+                    }
+                    if distance >= 7. {
+                        return true;
+                    }
+                    for j in -1..=1 {
+                        for k in -1..=1 {
+                            frontier.push((x + j, y + k));
+                        }
+                    }
+                }
+                false
+            })
+        })
+    })
 }
 
 #[cfg(test)]
@@ -161,6 +253,76 @@ mod tests {
             },
         )?
         .quality)
+    }
+
+    #[test]
+    fn cut_stroke_continues_through_one_edge_but_a_separate_tick_does_not() -> Result<()> {
+        let area = [[10., 70.], [70., 70.], [70., 10.], [10., 10.]];
+        let frame = Frame::new(area[0], area[1], area[3])?;
+        for continues in [false, true] {
+            let image = RgbImage::from_fn(120, 80, |x, y| {
+                let plateau = y == 40 && (24..=if continues { 105 } else { 69 }).contains(&x);
+                let tick = y == 44 && (70..=90).contains(&x);
+                Rgb(if plateau || tick {
+                    [0, 0, 220]
+                } else if x == 70 {
+                    [60; 3]
+                } else {
+                    [255; 3]
+                })
+            });
+            let t = trace(
+                &image,
+                &frame,
+                &area,
+                &TraceParams {
+                    line_color: Some([0, 0, 220]),
+                    ..Default::default()
+                },
+            )?;
+            assert!(!t.parts.is_empty());
+            assert_eq!(t.quality.clipped, [false, continues, false, false]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_darker_tick_touching_a_gray_endpoint_is_not_a_continuation() {
+        let color = [180; 3];
+        let image = RgbImage::from_fn(80, 50, |x, y| {
+            Rgb(if y == 25 && (8..50).contains(&x) {
+                color
+            } else if y == 25 && (50..60).contains(&x) {
+                [0; 3]
+            } else {
+                [255; 3]
+            })
+        });
+        let area = [[3., 45.], [50., 45.], [50., 5.], [3., 5.]];
+        let mix = crate::color::Mixture::new([255.; 3], color, 74.);
+        assert_eq!(
+            clipped(&image, &area, &[vec![[8.5, 25.5], [49.5, 25.5]]], &mix, 1.),
+            [false; 4]
+        );
+    }
+
+    #[test]
+    fn an_interior_turn_can_leave_the_area_between_two_visible_branches() {
+        let color = [0, 0, 220];
+        let image = RgbImage::from_fn(60, 55, |x, y| {
+            Rgb(if x == 30 && (4..=40).contains(&y) {
+                color
+            } else {
+                [255; 3]
+            })
+        });
+        let area = [[5., 45.], [55., 45.], [55., 20.], [5., 20.]];
+        let parts = [vec![[10., 40.], [30.5, 20.5], [48., 40.]]];
+        let mix = crate::color::Mixture::new([255.; 3], color, 74.);
+        assert_eq!(
+            clipped(&image, &area, &parts, &mix, 1.),
+            [false, false, true, false]
+        );
     }
 
     #[test]

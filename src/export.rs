@@ -27,6 +27,11 @@ pub fn export_table(
     options: ExportOptions,
 ) -> Result<String, Error> {
     let mut table = String::new();
+    if !options.tsv {
+        // Excel opens a CSV file without a byte order mark in a legacy code page
+        // and garbles the Cyrillic header. The clipboard TSV is already Unicode.
+        table.push('\u{FEFF}');
+    }
     let separator = match (options.tsv, options.decimal_comma) {
         (true, _) => "\t",
         (_, true) => ";",
@@ -133,6 +138,7 @@ mod tests {
                 };
                 let d = if comma { "," } else { "." };
                 assert!(text.contains(&format!("2024-03-01 23:59:59{d}5{sep}18{d}5")));
+                assert_eq!(text.starts_with('\u{FEFF}'), !tsv);
                 assert!(text.contains("\n\n"));
             }
         }

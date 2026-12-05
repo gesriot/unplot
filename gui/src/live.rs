@@ -34,7 +34,7 @@ pub(crate) struct ResultView {
 impl Job {
     pub(crate) fn run(self) -> Result<Box<ResultView>> {
         let start = Instant::now();
-        let (c, area, settings) = self.project.resolve()?;
+        let (c, area, settings) = self.project.resolve(&self.image)?;
         let image = {
             let mut cache = self
                 .erased
@@ -110,7 +110,7 @@ impl Job {
             "parts":output.parts, "spans":spans, "origin":origin, "axis":axis, "verticals":verticals,
             "mode":mode, "color":trace.line_color, "width":trace.width, "count":count,
             "coverage":q.coverage * 100., "hit":q.hit * 100., "partCount":q.parts, "fills":q.fills,
-            "doubtful":q.doubtful(), "ms":ms
+            "clipped":q.clipped, "doubtful":q.doubtful(), "ms":ms
         });
         Ok(Box::new(ResultView {
             calibration: c,
@@ -334,7 +334,7 @@ mod tests {
             points: vec![[18., 11.5], [30., 12.5]],
         });
         job.project.settings.insert("max_gap_px".into(), json!(0));
-        let (c, area, s) = job.project.resolve()?;
+        let (c, area, s) = job.project.resolve(&job.image)?;
         let clean = unplot::erase_strokes(&job.image, &area, &job.project.erase)?;
         let traced = s.trace(&clean, &c.frame, &area)?;
         let out = s.output(&traced, &c.frame)?;

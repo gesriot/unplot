@@ -37,10 +37,7 @@ function currentQuad() {
   if (!frame) return null;
   if (model.area) return corners(model.area, frame);
   if (checked) return checked.defaultArea;
-  // Preview a mark drag between validation replies, using the last confirmed inset.
-  const [xmin, , ymin] = moving.preview;
-  const xmax = frame.axes(model.points[1])[0], ymax = frame.axes(model.points[2])[1];
-  return xmax > xmin && ymax > ymin ? corners([xmin, xmax, ymin, ymax], frame) : null;
+  return corners(moving.preview, frame);
 }
 
 function drawArea(accent) {
@@ -63,6 +60,13 @@ function drawArea(accent) {
   ink.strokeStyle = accent; ink.lineWidth = 1.5; ink.stroke(outline);
   points.forEach(([x, y], i) => {
     const next = points[(i + 1) % 4];
+    if (result?.clipped[i]) {
+      ink.save();
+      ink.strokeStyle = getComputedStyle(canvas).getPropertyValue("--warn").trim();
+      ink.lineWidth = 3;
+      ink.beginPath(); ink.moveTo(x, y); ink.lineTo(...next); ink.stroke();
+      ink.restore();
+    }
     const cx = (x + next[0]) / 2, cy = (y + next[1]) / 2;
     ink.fillStyle = "white"; ink.fillRect(cx - 4, cy - 4, 8, 8);
     ink.strokeRect(cx - 4, cy - 4, 8, 8);

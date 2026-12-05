@@ -60,6 +60,8 @@ struct Case {
     crosses_break: bool,
     overlay_fills: Vec<[truth::Point; 2]>,
     area: [truth::Point; 4],
+    area_delta: Option<[f64; 4]>,
+    area_ms: Option<f64>,
     overlay_parts: Vec<Vec<truth::Point>>,
     transitions: transitions::Transitions,
     metrics: Measurements,
@@ -87,6 +89,7 @@ struct Options<'a> {
     jitter: f64,
     grow: f64,
     overlays: bool,
+    auto_area: bool,
     settings: unplot::Settings,
 }
 
@@ -99,16 +102,50 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
         "Размер {} не совпадает с эталоном",
         image_path.display()
     );
-    let (frame, area) = truth.placement(&path, options.jitter, options.grow)?;
     let mut settings = options.settings;
     if matches!(options.color, Color::Truth) {
         settings.params.line_color = Some(truth.line.color);
     }
     let (mut project, expected) = truth.project()?;
     let calibration = values::check(&truth, &project, expected)?;
+    let (exact, _) = truth.placement(&path, 0., 0.)?;
+    let (frame, area, area_delta, area_ms) = if options.auto_area {
+        let c = unplot::Calibration::new(
+            truth.shifted_marks(&path, options.jitter)?,
+            &project.x,
+            &project.y,
+        )?;
+        let start = Instant::now();
+        let mut found = c.frame_area(&image)?;
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        if options.grow > 0. {
+            let g = options.grow;
+            for (p, [dx, dy]) in found.iter_mut().zip([[-g, -g], [g, -g], [g, g], [-g, g]]) {
+                let [x, y] = c.frame.to_axes(*p);
+                *p = c.frame.to_pixel([x + dx, y + dy]);
+            }
+        }
+        // Compare both ends of each side along the true normal, including click tilt.
+        let bounds = |quad: [[f64; 2]; 4], axis: usize| {
+            let mut positions = quad.map(|p| exact.to_axes(p)[axis]);
+            positions.sort_by(f64::total_cmp);
+            positions
+        };
+        let delta = std::array::from_fn(|side| {
+            let a = bounds(found, side / 2);
+            let b = bounds(truth.area, side / 2);
+            let i = 2 * (side % 2);
+            let d = [a[i] - b[i], a[i + 1] - b[i + 1]];
+            if d[0].abs() > d[1].abs() { d[0] } else { d[1] }
+        });
+        (c.frame, found, Some(delta), Some(ms))
+    } else {
+        let (frame, area) = truth.placement(&path, options.jitter, options.grow)?;
+        (frame, area, None, None)
+    };
     if let Some(dir) = options.projects {
         project.points = truth.shifted_marks(&path, options.jitter)?;
-        project.area = Some(area);
+        project.area = (!options.auto_area || options.grow > 0.).then_some(area);
         values::save(project, dir, &path, options.preset, settings)?;
     }
     let start = Instant::now();
@@ -159,7 +196,6 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
         &filled,
         truth.dash.as_ref(),
     );
-    let (exact, _) = truth.placement(&path, 0., 0.)?;
     let levels = if matches!(
         options.settings.output,
         unplot::OutputMode::Steps | unplot::OutputMode::Auto
@@ -191,6 +227,8 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
         });
     Ok(Case {
         calibration,
+        area_delta,
+        area_ms,
         reference_parts: truth.curve.len(),
         crosses_break,
         quality,
@@ -479,7 +517,15 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
                 "Покрыто промежутков, px",
                 "Пересечён разрыв",
             ])
-            .chain(output::HEADERS),
+            .chain(output::HEADERS)
+            .chain([
+                "Δ Xmin, px",
+                "Δ Xmax, px",
+                "Δ Ymin, px",
+                "Δ Ymax, px",
+                "Поиск рамки, мс",
+                "Линия выходит за область",
+            ]),
     )?;
     for case in cases {
         let group = if case.real {
@@ -517,6 +563,17 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
         row.extend([g.filled, g.false_fill, g.omitted, g.covered].map(|v| v.to_string()));
         row.push(u8::from(case.crosses_break).to_string());
         row.extend(output::csv(case));
+        row.extend((0..4).map(|i| {
+            case.area_delta
+                .map(|d| d[i].to_string())
+                .unwrap_or_default()
+        }));
+        row.push(case.area_ms.map(|v| v.to_string()).unwrap_or_default());
+        row.push(
+            case.quality
+                .map(|q| u8::from(q.clipped.contains(&true)).to_string())
+                .unwrap_or_default(),
+        );
         writer.write_record(row)?;
     }
     writer.flush()?;
@@ -536,6 +593,7 @@ fn run() -> Result<()> {
         jitter: 0.,
         grow: 0.,
         overlays: false,
+        auto_area: false,
         settings: unplot::Settings::default(),
     };
     let mut preset = None;
@@ -588,6 +646,12 @@ fn run() -> Result<()> {
                 Some("baseline") => Algorithm::Baseline,
                 _ => bail!("Неизвестный алгоритм: {}", name.to_string_lossy()),
             };
+        } else if arg == "--area" {
+            options.auto_area = match args.next().as_deref().and_then(|v| v.to_str()) {
+                Some("auto") => true,
+                Some("truth") => false,
+                _ => bail!("Допустимые значения --area: auto, truth"),
+            };
         } else if arg == "--color" {
             options.color = match args
                 .next()
@@ -632,7 +696,7 @@ fn run() -> Result<()> {
             ));
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--write-projects ПАПКА] [--compare ФАЙЛ.csv] [--preset auto|smooth|steps|noisy|dashed|scan] [--set параметр=значение] [--output columns|simplified[=PX]|steps|envelope|auto] [--smooth N] [--color auto|truth] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
+                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--write-projects ПАПКА] [--compare ФАЙЛ.csv] [--preset auto|smooth|steps|noisy|dashed|scan] [--set параметр=значение] [--output columns|simplified[=PX]|steps|envelope|auto] [--smooth N] [--color auto|truth] [--area truth|auto] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
@@ -664,6 +728,45 @@ fn run() -> Result<()> {
         .unwrap_or_else(|| "bench/real".into());
     read_folder(&real, true, options, &mut cases)?;
     table(&cases);
+    println!(
+        "\nОбласть поиска\n| Набор | Картинок | Все стороны в пределах 2 px | Линия выходит за область |\n|---|---:|---:|---:|"
+    );
+    for real in [false, true] {
+        let rows: Vec<_> = cases.iter().filter(|c| c.real == real).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let name = if real {
+            "реальные"
+        } else {
+            "синтетические"
+        };
+        let aligned = rows
+            .iter()
+            .filter(|c| {
+                c.area_delta
+                    .is_some_and(|d| d.iter().all(|v| v.abs() <= 2. + 1e-9))
+            })
+            .count();
+        let count = rows
+            .iter()
+            .filter(|c| c.quality.is_some_and(|q| q.clipped.contains(&true)))
+            .count();
+        println!(
+            "| {name} | {} | {} | {} |",
+            rows.len(),
+            if options.auto_area {
+                aligned.to_string()
+            } else {
+                "–".into()
+            },
+            if matches!(options.algorithm, Algorithm::Trace) {
+                count.to_string()
+            } else {
+                "–".into()
+            }
+        );
+    }
     values::table(&cases);
     if options.settings.output == unplot::OutputMode::Envelope {
         envelope::table(&cases);

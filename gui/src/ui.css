@@ -96,7 +96,7 @@ dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20
 #swatch { width: 20px; height: 14px; border: 1px solid var(--muted); border-radius: 3px; }
 #line-width, #trace-time, #trace-status { color: var(--muted); font-size: 13px; }
 #metrics { gap: 3px 12px; margin: 8px 0; }
-#doubtful { padding: 7px 9px; margin-top: 6px; border-left: 3px solid var(--warn); background: var(--bg); font-size: 13px; }
+#doubtful, #clipped { padding: 7px 9px; margin-top: 6px; border-left: 3px solid var(--warn); background: var(--bg); font-size: 13px; }
 #pick[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 #result-mode:not(:empty), #export-csv { margin-top: 6px; }
 

@@ -66,11 +66,12 @@ pub(crate) fn viterbi(
     columns: &[Vec<Run>],
     params: &TraceParams,
     typical_peak: f32,
+    penalty: impl Fn(usize, f64) -> f64,
 ) -> Vec<Option<Run>> {
     let mut history = Vec::with_capacity(columns.len());
     let mut previous: &[Run] = &[];
     let mut scores = vec![0.];
-    for current in columns {
+    for (x, current) in columns.iter().enumerate() {
         let gap = previous.len();
         let mut parents = Vec::with_capacity(current.len() + 1);
         let mut next = Vec::with_capacity(current.len() + 1);
@@ -87,7 +88,7 @@ pub(crate) fn viterbi(
             }
             let reward = run.map_or(-params.gap_penalty, |r| {
                 let strength = f64::from((r.peak / typical_peak).min(1.));
-                r.mass.min(MAX_RUN_REWARD) * (0.5 + 0.5 * strength)
+                r.mass.min(MAX_RUN_REWARD) * (0.5 + 0.5 * strength) - penalty(x, r.center)
             });
             next.push(best + reward);
             parents.push(parent);
@@ -303,7 +304,7 @@ impl Repairs {
 
 pub(crate) fn repair(
     columns: &mut [Vec<Run>],
-    limits: &[std::ops::RangeInclusive<i64>],
+    contains: impl Fn(usize, i64) -> bool,
     width: f64,
     limit: f64,
     params: &TraceParams,
@@ -504,7 +505,7 @@ pub(crate) fn repair(
         patches.paint(knee, q, width, peak, &sample, params.weak_threshold);
     }
     for (x, (column, patch)) in columns.iter_mut().zip(&mut patches.columns).enumerate() {
-        patch.retain(|y, _| limits[x].contains(y));
+        patch.retain(|y, _| contains(x, *y));
         let mut rows = patch.keys().copied();
         let Some(mut lo) = rows.next() else { continue };
         let mut hi = rows.next_back().unwrap_or(lo);
@@ -540,6 +541,7 @@ pub(crate) fn join(
     frame: &crate::Frame,
     limit: f64,
     filled: &mut Vec<[Point; 2]>,
+    band: Option<&crate::guide::Band>,
 ) -> Vec<StrokePart> {
     let mut joined: Vec<StrokePart> = Vec::with_capacity(parts.len());
     for part in parts {
@@ -550,7 +552,10 @@ pub(crate) fn join(
             let q = part.points[0];
             let [a, b] = [frame.to_axes(p), frame.to_axes(q)];
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-            if dx >= 0. && dx.hypot(dy) <= limit + 1. {
+            if dx >= 0.
+                && dx.hypot(dy) <= limit + 1.
+                && band.is_none_or(|band| band.permits_join(a, b))
+            {
                 filled.push([p, q]);
                 left.points.extend(part.points);
                 left.band.extend(part.band);

@@ -159,12 +159,57 @@ def add_specks(image, parts, bounds, width, rgb, rng):
         draw.rectangle((x, y, x + size - 1, y + size - 1), fill=tuple(map(int, rgb)))
 
 
-def generate(out, seed, index):
+HARD_CASES = ("label", "key", "separate", "one-crossing", "many-crossings")
+
+
+def add_obstacle(ax, points, case, rgb, linewidth, aa, font, rng):
+    """Construct the obstacle in display space, before the common raster distortion."""
+    left, bottom, right, top = ax.bbox.extents
+    xs, starts, counts = np.unique(points[:, 0], return_index=True, return_counts=True)
+    first, last = points[starts, 1], points[starts + counts - 1, 1]
+
+    def height(x):
+        k = np.searchsorted(xs, x).clip(1, len(xs) - 1)
+        return last[k - 1] + (first[k] - last[k - 1]) * (x - xs[k - 1]) / (xs[k] - xs[k - 1])
+
+    if case in ("label", "key"):
+        x = rng.uniform(.18, .68)
+        y = (height(left + x * (right - left)) - bottom + rng.uniform(-12, 12)) / (top - bottom)
+        if case == "label":
+            ax.text(x, np.clip(y, .04, .94), "Участок 2", color=rgb / 255, fontsize=font,
+                    transform=ax.transAxes, clip_on=True)
+        else:
+            ax.legend(loc="center left", bbox_to_anchor=(x, np.clip(y, .12, .88)), fontsize=font)
+        return
+
+    # At a vertical edge the other curve must clear both ends. Between knots
+    # both lines are straight, so a change of side gives exactly one crossing.
+    knots = np.union1d(xs, np.linspace(xs[0], xs[-1], 41))
+    lower = height(knots)
+    upper = lower.copy()
+    ids = np.searchsorted(knots, xs)
+    lower[ids], upper[ids] = np.minimum(first, last), np.maximum(first, last)
+    u = (knots - knots[0]) / (knots[-1] - knots[0])
+    n = {"separate": 0, "one-crossing": 1, "many-crossings": 3}[case]
+    breaks = (np.arange(n) + rng.uniform(.35, .65, n)) / max(1, n)
+    side = rng.choice([-1, 1]) * (-1) ** np.searchsorted(breaks, u)
+    gap = (top - bottom) * (.08 + .045 * np.sin(8 * u + rng.uniform(0, 6)))
+    other = np.where(side > 0, upper + gap, lower - gap)
+    x, y = ax.transData.inverted().transform(np.column_stack((knots, other))).T
+    ax.plot(x, y, color=rgb / 255, linewidth=linewidth, snap=False, antialiased=aa,
+            solid_capstyle="butt", solid_joinstyle="round")
+
+
+def generate(out, seed, index, hard=False):
     sequence = np.random.SeedSequence([seed, index])
     rng = np.random.default_rng(sequence)
     grid_seed, sparse_seed, neutral_seed = sequence.spawn(3)
     family = FAMILIES[(index - 1) % len(FAMILIES)]
-    width = int(rng.integers(500, 1801))
+    case = None
+    if hard:
+        family = ("smooth", "step", "spiky")[(index - 1) % 3]
+        case = HARD_CASES[((index - 1) // 3) % len(HARD_CASES)]
+    width = int(rng.integers(500, 961 if hard else 1801))
     height = round(width * rng.uniform(.45, .8))
     dpi = int(rng.integers(72, 201))
     fig = Figure(figsize=np.nextafter(np.array([width, height]) / dpi, np.inf), dpi=dpi)
@@ -204,6 +249,8 @@ def generate(out, seed, index):
                 base = (math.log(value / low) / math.log(high / low) if log_y
                         else (value - low) / (high - low))
         x, y = sparse_signal(family, sparse_rng, span, base)
+    if hard:
+        y = .15 + .7 * y
     x = x0 + (.01 + .98 * x) * dx
     y = low * (high / low) ** y if log_y else low + y * (high - low)
     rgb = np.rint(np.array(COLORS[rng.integers(len(COLORS))]) * 255).astype(int)
@@ -262,7 +309,11 @@ def generate(out, seed, index):
     for spine in ax.spines.values():
         spine.set_linewidth(1 * 72 / dpi)
     label = rng.choice(["none", "legend", "text"], p=[.68, .17, .15])
-    if label == "legend":
+    if hard:
+        label = "hard-" + case
+        add_obstacle(ax, points, case, rgb, line_width * 72 / dpi, aa, font,
+                     np.random.default_rng([seed, index, 18]))
+    elif label == "legend":
         ax.legend(loc="upper right", fontsize=font)
     elif label == "text":
         ax.text(.25, .62, "Участок 2", color=rgb / 255, transform=ax.transAxes, fontsize=font)
@@ -322,11 +373,18 @@ def generate(out, seed, index):
 
 def main():
     parser = argparse.ArgumentParser(description="Набор графиков с пиксельными эталонами")
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "data")
-    parser.add_argument("--count", type=int, default=240)
-    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--count", type=int)
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--check", action="store_true", help="проверить существующий набор")
+    parser.add_argument("--hard", action="store_true", help="добавить помехи цвета целевой линии")
     args = parser.parse_args()
+    if args.out is None:
+        args.out = Path(__file__).resolve().parent / ("hard" if args.hard else "data")
+    if args.count is None:
+        args.count = 120 if args.hard else 240
+    if args.seed is None:
+        args.seed = 18 if args.hard else 1
     if args.check:
         from check import check
         check(args.out)
@@ -336,7 +394,7 @@ def main():
         args.out.mkdir(parents=True, exist_ok=True)
         matplotlib.rcParams["path.simplify"] = False
         for index in range(1, args.count + 1):
-            generate(args.out, args.seed, index)
+            generate(args.out, args.seed, index, args.hard)
         print(f"Записано графиков: {args.count}")
 
 

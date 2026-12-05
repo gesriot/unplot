@@ -74,7 +74,7 @@ fn run() -> Result<()> {
     } else {
         unplot::erase_strokes(&image, &area, &project.erase)?
     };
-    let t = s.trace(&image, &c.frame, &area)?;
+    let t = s.trace_with_guide(&image, &c.frame, &area, project.guide()?.as_ref())?;
     let out = s.output(&t, &c.frame)?;
     let traced = start.elapsed() - read;
     let table = export_table(&out, &c, options)?;

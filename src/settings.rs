@@ -85,7 +85,18 @@ impl Settings {
         frame: &Frame,
         area: &[[f64; 2]; 4],
     ) -> Result<Trace, Error> {
-        crate::trace::trace_with(image, frame, area, self)
+        self.trace_with_guide(image, frame, area, None)
+    }
+
+    /// Restrict pigment and path selection to an optional guide in source pixels.
+    pub fn trace_with_guide(
+        &self,
+        image: &RgbImage,
+        frame: &Frame,
+        area: &[[f64; 2]; 4],
+        guide: Option<&crate::Guide>,
+    ) -> Result<Trace, Error> {
+        crate::trace::trace_with(image, frame, area, self, guide)
     }
 
     /// Present an existing trace using the selected mode and smoothing window.

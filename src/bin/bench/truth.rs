@@ -59,28 +59,32 @@ struct Calibration {
     y_axis: Axis,
 }
 
+// Stable across directories and runs, including the phase of each guide click.
+pub(super) fn uniform(name: &Path) -> Result<impl FnMut() -> f64> {
+    let mut state = name
+        .file_name()
+        .context("У эталона нет имени файла")?
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
+    Ok(move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1_u64 << 53) as f64
+    })
+}
+
 impl Truth {
     fn marks(&self) -> [Point; 3] {
         let c = &self.calibration;
         [c.origin.px, c.x_max.px, c.y_max.px]
     }
     pub(super) fn shifted_marks(&self, name: &Path, jitter: f64) -> Result<[Point; 3]> {
-        let name = name.file_name().context("У эталона нет имени файла")?;
-        // FNV-1a of the basename, followed by six reproducible uniform offsets.
-        let mut state = name
-            .as_encoded_bytes()
-            .iter()
-            .fold(0xcbf29ce484222325_u64, |h, b| {
-                (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-            });
-        let mut shift = |point: Point| {
-            point.map(|v| {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                v + jitter * (2. * ((state >> 11) as f64 / (1_u64 << 53) as f64) - 1.)
-            })
-        };
+        let mut random = uniform(name)?;
+        let mut shift = |p: Point| p.map(|v| v + jitter * (2. * random() - 1.));
         Ok(self.marks().map(&mut shift))
     }
     pub(super) fn project(&self) -> Result<(unplot::Project, [f64; 4])> {

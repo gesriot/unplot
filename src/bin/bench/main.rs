@@ -1,4 +1,5 @@
 mod envelope;
+mod guide;
 mod metrics;
 mod output;
 mod report;
@@ -60,6 +61,8 @@ struct Case {
     crosses_break: bool,
     overlay_fills: Vec<[truth::Point; 2]>,
     area: [truth::Point; 4],
+    guide: Option<unplot::Guide>,
+    outside: Option<f64>,
     area_delta: Option<[f64; 4]>,
     area_ms: Option<f64>,
     overlay_parts: Vec<Vec<truth::Point>>,
@@ -90,6 +93,9 @@ struct Options<'a> {
     grow: f64,
     overlays: bool,
     auto_area: bool,
+    guided: bool,
+    guide_width: f64,
+    guide_shift: f64,
     settings: unplot::Settings,
 }
 
@@ -143,15 +149,26 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
         let (frame, area) = truth.placement(&path, options.jitter, options.grow)?;
         (frame, area, None, None)
     };
+    let guide = options
+        .guided
+        .then(|| guide::clicks(&truth, &path, options.guide_width, options.guide_shift))
+        .transpose()?;
     if let Some(dir) = options.projects {
         project.points = truth.shifted_marks(&path, options.jitter)?;
         project.area = (!options.auto_area || options.grow > 0.).then_some(area);
-        values::save(project, dir, &path, options.preset, settings)?;
+        values::save(
+            project,
+            dir,
+            &path,
+            options.preset,
+            settings,
+            guide.as_ref(),
+        )?;
     }
     let start = Instant::now();
-    let (output, raw, used_color, filled, pen, quality) = match options.algorithm {
+    let (output, raw, used_color, filled, pen, quality, lattice) = match options.algorithm {
         Algorithm::Trace => {
-            let t = settings.trace(&image, &frame, &area)?;
+            let t = settings.trace_with_guide(&image, &frame, &area, guide.as_ref())?;
             (
                 settings.output(&t, &frame)?,
                 t.parts,
@@ -159,6 +176,7 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
                 t.filled,
                 t.width,
                 Some(t.quality),
+                t.lattice,
             )
         }
         Algorithm::Baseline => {
@@ -171,7 +189,7 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
                 settings.output,
                 settings.smooth_window,
             )?;
-            (out, raw, truth.line.color, Vec::new(), 1., None)
+            (out, raw, truth.line.color, Vec::new(), 1., None, frame)
         }
     };
     let ms = start.elapsed().as_secs_f64() * 1000.;
@@ -225,7 +243,13 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
                 })
             })
         });
+    let outside = guide
+        .as_ref()
+        .map(|g| guide::outside(g, &truth, &lattice))
+        .transpose()?;
     Ok(Case {
+        guide,
+        outside,
         calibration,
         area_delta,
         area_ms,
@@ -242,7 +266,7 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
         raw_points: raw.iter().map(Vec::len).sum(),
         points: found.iter().map(Vec::len).sum(),
         levels,
-        overlay_levels: if options.overlays && !real {
+        overlay_levels: if options.overlays && (!real || options.guided) {
             output
                 .levels
                 .iter()
@@ -251,7 +275,7 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
         } else {
             Vec::new()
         },
-        overlay_fills: if options.overlays && !real {
+        overlay_fills: if options.overlays && (!real || options.guided) {
             filled
         } else {
             Vec::new()
@@ -267,7 +291,7 @@ fn run_case(path: PathBuf, real: bool, options: Options<'_>) -> Result<Case> {
         part_count: raw.len(),
         band,
         area,
-        overlay_parts: if options.overlays && !real {
+        overlay_parts: if options.overlays && (!real || options.guided) {
             found
         } else {
             Vec::new()
@@ -525,6 +549,7 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
                 "Δ Ymax, px",
                 "Поиск рамки, мс",
                 "Линия выходит за область",
+                "Эталон вне досягаемости полосы, %",
             ]),
     )?;
     for case in cases {
@@ -574,6 +599,7 @@ fn write_csv(path: &Path, cases: &[Case]) -> Result<()> {
                 .map(|q| u8::from(q.clipped.contains(&true)).to_string())
                 .unwrap_or_default(),
         );
+        row.push(case.outside.map(|v| v.to_string()).unwrap_or_default());
         writer.write_record(row)?;
     }
     writer.flush()?;
@@ -594,6 +620,9 @@ fn run() -> Result<()> {
         grow: 0.,
         overlays: false,
         auto_area: false,
+        guided: false,
+        guide_width: 12.,
+        guide_shift: 10.,
         settings: unplot::Settings::default(),
     };
     let mut preset = None;
@@ -673,6 +702,25 @@ fn run() -> Result<()> {
             overlay = Some(PathBuf::from(
                 args.next().context("После --overlay укажите папку")?,
             ));
+        } else if arg == "--guide" {
+            options.guided = true;
+        } else if arg == "--guide-width" || arg == "--guide-shift" {
+            let v: f64 = args
+                .next()
+                .context("Укажите расстояние в пикселях")?
+                .to_string_lossy()
+                .parse()
+                .context("Некорректное расстояние")?;
+            ensure!(
+                v.is_finite() && v > 0.,
+                "Расстояние должно быть положительным и конечным"
+            );
+            if arg == "--guide-width" {
+                options.guide_width = v;
+            } else {
+                ensure!(v >= 3., "Максимальный сдвиг должен быть не меньше 3 px");
+                options.guide_shift = v;
+            }
         } else if arg == "--jitter" || arg == "--grow" {
             let distance: f64 = args
                 .next()
@@ -696,7 +744,7 @@ fn run() -> Result<()> {
             ));
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--write-projects ПАПКА] [--compare ФАЙЛ.csv] [--preset auto|smooth|steps|noisy|dashed|scan] [--set параметр=значение] [--output columns|simplified[=PX]|steps|envelope|auto] [--smooth N] [--color auto|truth] [--area truth|auto] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
+                "Запуск: bench [ПАПКА...] [--algo trace|baseline] [--csv ФАЙЛ] [--write-projects ПАПКА] [--compare ФАЙЛ.csv] [--preset auto|smooth|steps|noisy|dashed|scan] [--set параметр=значение] [--output columns|simplified[=PX]|steps|envelope|auto] [--smooth N] [--color auto|truth] [--area truth|auto] [--guide] [--guide-width PX] [--guide-shift PX] [--jitter PX] [--grow PX] [--worst N] [--overlay ПАПКА]"
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
@@ -705,6 +753,10 @@ fn run() -> Result<()> {
             folders.push(PathBuf::from(arg));
         }
     }
+    ensure!(
+        !options.guided || matches!(options.algorithm, Algorithm::Trace),
+        "Направляющая поддерживается только алгоритмом trace"
+    );
     if folders.is_empty() {
         folders.push("bench/data".into());
     }
@@ -767,6 +819,7 @@ fn run() -> Result<()> {
             }
         );
     }
+    guide::table(&cases);
     values::table(&cases);
     if options.settings.output == unplot::OutputMode::Envelope {
         envelope::table(&cases);
@@ -776,7 +829,7 @@ fn run() -> Result<()> {
         settings::table(&cases, preset);
     }
     if let Some(path) = compare {
-        report::compare(&cases, &path)
+        report::compare(&cases, &path, options.guided, worst, overlay.as_deref())
             .with_context(|| format!("Не удалось сравнить с {}", path.display()))?;
     }
     if let Some(path) = csv {

@@ -21,8 +21,52 @@ pub struct Project {
     pub preset: Preset,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub erase: Vec<crate::EraseStroke>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    /// Tracing overrides retained by editors, including the optional file-level guide.
+    #[serde(flatten, with = "overrides")]
     pub settings: Map<String, Value>,
+}
+
+// Editors already preserve unknown tracing overrides. Split out the root-level
+// guide on disk so that opening and resaving a project also preserves its clicks.
+mod overrides {
+    use super::*;
+    use serde::{Deserializer, Serializer, ser::SerializeMap};
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Map<String, Value>, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default)]
+            settings: Map<String, Value>,
+            guide: Option<Value>,
+        }
+        let mut fields = Fields::deserialize(d)?;
+        if let Some(g) = fields.guide {
+            fields.settings.insert("guide".into(), g);
+        }
+        Ok(fields.settings)
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        settings: &Map<String, Value>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(None)?;
+        if let Some(guide) = settings.get("guide") {
+            map.serialize_entry("guide", guide)?;
+            if settings.len() > 1 {
+                let rest: std::collections::BTreeMap<_, _> = settings
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "guide")
+                    .collect();
+                map.serialize_entry("settings", &rest)?;
+            }
+        } else if !settings.is_empty() {
+            map.serialize_entry("settings", settings)?;
+        }
+        map.end()
+    }
 }
 
 impl Project {
@@ -41,6 +85,7 @@ impl Project {
                 "Нужен относительный путь к файлу изображения",
             ));
         }
+        self.guide()?;
         for stroke in &self.erase {
             stroke.validate()?;
         }
@@ -50,7 +95,9 @@ impl Project {
         }
         let mut v = serde_json::to_value(self.preset.settings())?;
         for (key, value) in &self.settings {
-            v[key] = value.clone();
+            if key != "guide" {
+                v[key] = value.clone();
+            }
         }
         let s: Settings = serde_json::from_value(v).map_err(Error::SettingType)?;
         s.check_path(f64::MAX)?;
@@ -73,6 +120,29 @@ impl Project {
         project.validated()?;
         Ok(project)
     }
+    pub fn guide(&self) -> Result<Option<crate::Guide>, Error> {
+        let guide: Option<crate::Guide> = self
+            .settings
+            .get("guide")
+            .map(crate::Guide::deserialize)
+            .transpose()?;
+        if let Some(g) = &guide {
+            g.validate()?;
+        }
+        Ok(guide)
+    }
+
+    pub fn set_guide(&mut self, guide: Option<&crate::Guide>) -> Result<(), Error> {
+        if let Some(g) = guide {
+            g.validate()?;
+            self.settings
+                .insert("guide".into(), serde_json::to_value(g)?);
+        } else {
+            self.settings.remove("guide");
+        }
+        Ok(())
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         self.validated()?;
         crate::save_text(path, &serde_json::to_string_pretty(self)?)

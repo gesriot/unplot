@@ -5,6 +5,7 @@ mod direction;
 mod erase;
 mod export;
 mod frame;
+mod guide;
 mod guides;
 mod legend;
 mod limbs;
@@ -27,6 +28,7 @@ pub use color::sample_line_color;
 pub use erase::{EraseStroke, erase_strokes};
 pub use export::{ExportOptions, export_table, save_text};
 pub use frame::Frame;
+pub use guide::Guide;
 pub use image::RgbImage;
 pub use output::{
     DEFAULT_TOLERANCE, Level, Output, OutputMode, build_output, build_output_smoothed,

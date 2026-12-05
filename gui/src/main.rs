@@ -490,7 +490,7 @@ fn run() -> Result<()> {
             }
             Event::UserEvent(Action::Window(Message::Save { draft, area, save_as })) => {
                 let Some(doc) = &mut document else {
-                    notify(json!({"error": "Откройте картинку перед сохранением проекта."}));
+                    notify(json!({"error": "Откройте картинку перед сохранением проекта"}));
                     return;
                 };
                 let Some(path) = save_location(doc, save_as) else {

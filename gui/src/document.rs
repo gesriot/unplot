@@ -115,7 +115,7 @@ impl Document {
 
     pub(crate) fn project(&self, mut draft: Draft, area: Option<Quad>) -> Result<Project> {
         let [Some(origin), Some(xmax), Some(ymax)] = draft.points else {
-            bail!("Установите три метки и введите значения осей.");
+            bail!("Установите три метки и введите значения осей");
         };
         let preset = draft.preset;
         let mut settings = self.settings.clone();
@@ -175,7 +175,7 @@ impl Document {
         };
         ensure!(
             file != image && fs::canonicalize(&file).ok().as_ref() != Some(&image),
-            "Выберите для проекта имя, отличное от имени картинки."
+            "Выберите для проекта имя, отличное от имени картинки"
         );
         project.image = relative(&image, &dir)?;
         // Keep the sidecar only after the project has also been written.

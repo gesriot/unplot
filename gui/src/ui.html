@@ -46,8 +46,8 @@
   </main>
   <aside>
     <section id="axes" aria-labelledby="axes-title">
-      <div class="heading"><h2 id="axes-title">1 Оси</h2><span id="progress"></span></div>
-      <p id="instruction" aria-live="polite">Откройте картинку, чтобы задать оси.</p>
+      <div class="heading"><h2 id="axes-title"><span class="step">1</span> Оси</h2><span id="progress"></span></div>
+      <p id="instruction" aria-live="polite">Откройте картинку, чтобы задать оси</p>
       <div id="fields" hidden></div>
       <div id="axis-controls" hidden>
         <div class="scales"><label><input type="checkbox" id="log-x"> лог. X</label>
@@ -61,7 +61,7 @@
       </div>
     </section>
     <section class="trace-section" aria-labelledby="line-title">
-      <h2 id="line-title">2 Линия</h2>
+      <h2 id="line-title"><span class="step">2</span> Линия</h2>
       <div class="line-info"><span id="swatch"></span><span id="line-color">–</span><span id="line-width"></span></div>
       <div class="line-actions"><button id="pick" aria-pressed="false" disabled>Пипетка</button>
         <button id="auto-color" disabled>Авто</button>
@@ -72,7 +72,7 @@
       <p id="pick-help" class="hint" hidden>Щёлкните по линии. Esc – отмена.</p>
     </section>
     <section class="trace-section" aria-labelledby="preset-title">
-      <h2 id="preset-title"><label for="preset">3 Пресет</label></h2>
+      <h2 id="preset-title"><label for="preset"><span class="step">3</span> Пресет</label></h2>
       <select id="preset" disabled>
         <option value="auto">Авто</option><option value="smooth">Плавная кривая</option>
         <option value="steps">Ступенчатый</option><option value="noisy">Шумный сигнал</option>
@@ -85,10 +85,10 @@
       </details>
     </section>
     <section class="trace-section" aria-labelledby="result-title">
-      <div class="heading"><h2 id="result-title">4 Результат</h2><span id="trace-time"></span></div>
-      <p id="trace-status" role="status">Откройте график и задайте оси.</p>
+      <div class="heading"><h2 id="result-title"><span class="step">4</span> Результат</h2><span id="trace-time"></span></div>
+      <p id="trace-status" role="status">Откройте график и задайте оси</p>
       <p id="clipped" hidden><strong>Линия выходит за область – расширьте её</strong></p>
-      <p id="doubtful" hidden><strong>Результат сомнительный</strong><br>Проверьте область и цвет линии пипеткой.</p>
+      <p id="doubtful" hidden><strong>Результат сомнительный</strong><br>Проверьте область и цвет линии пипеткой</p>
       <dl id="metrics" hidden>
         <dt>Покрытие</dt><dd id="coverage"></dd><dt>Попадание</dt><dd id="hit"></dd>
         <dt>Частей</dt><dd id="parts"></dd><dt>Заполнено разрывов</dt><dd id="fills"></dd>
@@ -107,8 +107,8 @@
       <dt>Масштаб</dt><dd id="scale">–</dd>
     </dl>
     <div class="controls"><button id="fit" disabled>Вписать</button><button id="actual" disabled>100 %</button></div>
-    <p class="hint">Масштаб – щипок, <span id="wheel-key"></span> + колесо или клавиши + и −.</p>
-    <p class="hint">Сдвиг – прокрутка или перетаскивание с пробелом либо средней кнопкой мыши.</p>
+    <p class="hint">Масштаб – щипок, <span id="wheel-key"></span> + колесо или клавиши + и −</p>
+    <p class="hint">Сдвиг – прокрутка или перетаскивание с пробелом либо средней кнопкой мыши</p>
   </aside>
   <dialog id="help" aria-labelledby="help-title">
     <div class="help-heading"><h2 id="help-title">Справка</h2><button id="close-help" autofocus>Закрыть</button></div>

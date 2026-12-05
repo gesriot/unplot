@@ -168,6 +168,7 @@ fn run() -> Result<()> {
     }
     ensure!(info || output.is_some(), "{USAGE}");
     let path = path.context(USAGE)?;
+    ensure!(!replot::is_foreign_json(&path), replot::NOT_A_TABLE);
     let graph_input = is_graph_file(&path);
     ensure!(
         !(graph_input && chart_file.is_some()),

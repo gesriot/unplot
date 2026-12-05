@@ -35,6 +35,19 @@ pub fn is_graph_file(path: &Path) -> bool {
         .is_some_and(|s| s.to_ascii_lowercase().ends_with(".replot.json"))
 }
 
+/// Shown for JSON that is not a graph file: most likely an unplot project.
+pub const NOT_A_TABLE: &str = "Replot открывает таблицы CSV и TSV и файлы графика .replot.json. \
+Если это проект Unplot, откройте его в Unplot и нажмите «Построить график».";
+
+/// Unplot projects are JSON too, but Replot reads only the tables made from them.
+pub fn is_foreign_json(path: &Path) -> bool {
+    !is_graph_file(path)
+        && path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct GraphFile {
     format: u32,
@@ -145,6 +158,14 @@ impl GraphFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unplot_projects_are_not_read_as_tables() {
+        assert!(is_foreign_json(Path::new("график.unplot.json")));
+        assert!(is_foreign_json(Path::new("graph.JSON")));
+        assert!(!is_foreign_json(Path::new("график.replot.json")));
+        assert!(!is_foreign_json(Path::new("таблица.csv")));
+    }
     use anyhow::Result;
     use serde_json::{Value, json};
 

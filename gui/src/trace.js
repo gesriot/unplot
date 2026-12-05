@@ -48,7 +48,7 @@ function tracePanel() {
   byId("result-mode").textContent = result ? modes[result.mode] : "";
   byId("trace-time").textContent = result ? metric.format(result.ms) + " мс" : "";
   byId("trace-status").textContent = traceNote || (pendingTrace ? "Идёт расчёт…" :
-    result ? "" : "Для трассировки задайте три метки и значения осей.");
+    result ? "" : "Для трассировки задайте три метки и значения осей");
   byId("clipped").hidden = !result?.clipped.some(Boolean);
   byId("doubtful").hidden = !result?.doubtful;
   byId("metrics").hidden = !result;

@@ -122,16 +122,16 @@ function panel() {
   byId("area-status").textContent = model.area ? "Область изменена" : "Область по рамке графика";
   byId("reset-area").disabled = !model.area;
   byId("area-note").textContent = adjustedArea && model.area
-    ? "Область проекта приведена к прямоугольнику вдоль осей."
+    ? "Область проекта приведена к прямоугольнику вдоль осей"
     : (!model.area && checked?.areaError || "");
   const k = model.step;
   const phrases = ["начало отсчёта O", "отметку Xmax на оси X", "отметку Ymax на пунктирной прямой"];
   byId("progress").textContent = k === 3 && checked?.ready ? "Готово" : k + " из 3";
   byId("instruction").textContent = k === 3
-    ? (checked && !checked.ready ? "Проверьте значения осей." : "Метки можно перетаскивать, значения – редактировать.")
-    : paused ? "Установка приостановлена."
-    : model.points[k] ? ["Введите x₀ и y₀. Подтвердите клавишей Enter.", "Введите значение Xmax и нажмите Enter.", "Введите значение Ymax и нажмите Enter."][k]
-    : "Укажите " + phrases[k] + ".";
+    ? (checked && !checked.ready ? "Проверьте значения осей" : "Метки можно перетаскивать, значения – редактировать")
+    : paused ? "Установка приостановлена"
+    : model.points[k] ? ["Введите x₀ и y₀. Подтвердите клавишей Enter.", "Введите значение Xmax и нажмите Enter", "Введите значение Ymax и нажмите Enter"][k]
+    : "Укажите " + phrases[k];
   byId("resume").hidden = !paused;
   updateHistoryButtons();
   inputs.forEach((input, i) => {

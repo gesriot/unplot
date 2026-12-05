@@ -86,6 +86,8 @@ dialog h2 { font-size: 18px; }
 dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 
 .trace-section { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+/* Step numbers stay readable but recede behind the section names. */
+.step { color: var(--muted); }
 .trace-section h2 { font-size: 17px; letter-spacing: 0; text-transform: none; color: var(--text); }
 .trace-section select { width: 100%; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; margin-top: 7px; }
 .trace-section label:has(input) { display: block; margin: 5px 0; }

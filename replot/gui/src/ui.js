@@ -108,14 +108,14 @@ function request(field, delay = 0) {
     const integer = key === "width" || key === "height";
     if (!(value > 0 && Number.isFinite(value)) || (integer && (!Number.isInteger(value) || value > 64000000))) {
       invalid = true;
-      showError(key, integer ? "Введите целое положительное число пикселей." : "Введите положительное число.");
+      showError(key, integer ? "Введите целое положительное число пикселей" : "Введите положительное число");
       return;
     }
     chart[key] = value;
   }
   if (chart.width * chart.height > 64000000) {
     invalid = true;
-    showError("width", "Площадь изображения должна быть не больше 64 миллионов пикселей.");
+    showError("width", "Площадь изображения должна быть не больше 64 миллионов пикселей");
     return;
   }
   const bounds = axis => {
@@ -293,7 +293,7 @@ async function receive(m) {
   const image = new Image();
   image.src = m.plot;
   try { await image.decode(); }
-  catch { if (current()) { invalid = true; showError("", "Не удалось открыть изображение графика."); } return; }
+  catch { if (current()) { invalid = true; showError("", "Не удалось открыть изображение графика"); } return; }
   if (!current()) return;
   image.id = "plot"; image.alt = "График по таблице";
   byId("plot").replaceWith(image);

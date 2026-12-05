@@ -65,6 +65,7 @@ impl Document {
                 (table, source, Some(path), name, Some(file.chart))
             }
             Input::File(path) => {
+                ensure!(!replot::is_foreign_json(&path), replot::NOT_A_TABLE);
                 let text = fs::read_to_string(&path)
                     .with_context(|| format!("Не удалось прочитать таблицу {}", path.display()))?;
                 let name = filename(&path);

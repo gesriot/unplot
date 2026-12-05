@@ -54,7 +54,7 @@ async function startSave(saveAs) {
     await new Promise(resolve => requestAnimationFrame(resolve));
   }
   if (model.step !== 3 || !checked.ready || !currentQuad()) {
-    receive({error: checked?.areaError || "Для сохранения установите три метки и проверьте значения осей."});
+    receive({error: checked?.areaError || "Для сохранения установите три метки и проверьте значения осей"});
     return;
   }
   savingSnapshot = JSON.stringify(model);

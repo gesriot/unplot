@@ -26,7 +26,7 @@ byId("fit").onclick = fit;
 byId("actual").onclick = () => zoom(1, center());
 
 function receive(message) {
-  if (projectReply(message)) return;
+  if (traceReply(message) || projectReply(message)) return;
   if ("checked" in message || "cursor" in message) {
     axesReply(message);
   } else if ("hover" in message) {
@@ -176,7 +176,10 @@ canvas.onpointerdown = event => {
   coordinates();
   if (!picture) return;
   if (!(event.button === 1 || (event.button === 0 && spaceDown))) {
-    if (event.button === 0) markDown(event);
+    if (event.button === 0) {
+      if (picking) pickAtCursor();
+      else markDown(event);
+    }
     return;
   }
   event.preventDefault();
@@ -217,7 +220,7 @@ window.addEventListener("blur", () => {
 window.addEventListener("keyup", event => { if (event.code === "Space") setSpace(false); });
 window.addEventListener("keydown", event => {
   if (event.isComposing || busy || byId("unsaved").open) return;
-  if (event.key === "Escape" && picture) { event.preventDefault(); escapeAxes(); return; }
+  if (event.key === "Escape" && picture) { event.preventDefault(); if (picking) setPicking(false); else escapeAxes(); return; }
   const modifier = window.isMac ? event.metaKey : event.ctrlKey;
   if (modifier && !event.altKey && event.code === "KeyS") {
     event.preventDefault();
@@ -232,6 +235,11 @@ window.addEventListener("keydown", event => {
     }
     return;
   }
+  if (modifier && !event.altKey && !event.shiftKey && event.code === "KeyC") {
+    event.preventDefault();
+    if (!event.repeat) requestTable(true);
+    return;
+  }
   if (modifier && !event.altKey && (event.code === "KeyZ" || (!window.isMac && event.code === "KeyY"))) {
     event.preventDefault();
     changeHistory(event.shiftKey || event.code === "KeyY" ? 1 : -1);
@@ -243,6 +251,11 @@ window.addEventListener("keydown", event => {
     return;
   }
   if (!picture || event.altKey || event.metaKey || event.ctrlKey) return;
+  if (!event.target.matches("select") && ["KeyI", "KeyR"].includes(event.code)) {
+    event.preventDefault();
+    if (!event.repeat) byId(event.code === "KeyI" ? "pick" : "show-trace").click();
+    return;
+  }
   switch (event.key) {
     case "+": case "=": zoom(scale * Math.SQRT2); break;
     case "-": case "−": zoom(scale / Math.SQRT2); break;

@@ -1,13 +1,14 @@
 use crate::axes::Draft;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 use std::{
     ffi::OsStr,
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
-use unplot::{Preset, Project};
+use unplot::{Project, RgbImage};
 
 type Quad = [[f64; 2]; 4];
 
@@ -15,8 +16,7 @@ type Quad = [[f64; 2]; 4];
 pub(crate) struct Document {
     pub(crate) image: Option<PathBuf>,
     pub(crate) file: Option<PathBuf>,
-    clipboard: Vec<u8>,
-    preset: Preset,
+    pub(crate) raster: Arc<RgbImage>,
     settings: Map<String, Value>,
 }
 
@@ -41,9 +41,9 @@ fn relative(image: &Path, directory: &Path) -> Result<PathBuf> {
 }
 
 impl Document {
-    pub(crate) fn clipboard(bytes: Vec<u8>) -> Self {
+    pub(crate) fn from_raster(image: RgbImage) -> Self {
         Self {
-            clipboard: bytes,
+            raster: Arc::new(image),
             ..Self::default()
         }
     }
@@ -60,17 +60,17 @@ impl Document {
                 "points":project.points,
                 "values":[project.x.values[0],project.y.values[0],project.x.values[1],project.y.values[1]],
                 "scales":[project.x.scale,project.y.scale],
-                "quad":project.area,
+                "quad":project.area, "preset":project.preset, "color":project.settings.get("line_color"),
             });
             let image = path.with_file_name(project.image);
-            doc.preset = project.preset;
             doc.settings = project.settings;
             doc.file = Some(path);
             image
         } else {
             path
         };
-        let bytes = unplot::encode_png(&unplot::load(&image)?)?;
+        doc.raster = Arc::new(unplot::load(&image)?);
+        let bytes = unplot::encode_png(&doc.raster)?;
         doc.image = Some(image);
         Ok((doc, state, bytes))
     }
@@ -95,10 +95,37 @@ impl Document {
         format!("{}.unplot.json", stem.to_string_lossy())
     }
 
-    pub(crate) fn save(&mut self, path: &Path, draft: Draft, area: Option<Quad>) -> Result<()> {
+    pub(crate) fn project(&self, draft: Draft, area: Option<Quad>) -> Result<Project> {
         let [Some(origin), Some(xmax), Some(ymax)] = draft.points else {
             bail!("Установите три метки и введите значения осей.");
         };
+        let preset = draft.preset;
+        let mut settings = self.settings.clone();
+        if let Some(color) = draft.color {
+            settings.insert("line_color".into(), json!(color));
+        } else {
+            settings.remove("line_color");
+        }
+        let [x, y] = draft.into_axes();
+        Ok(Project {
+            format: 1,
+            image: self
+                .image
+                .as_deref()
+                .and_then(Path::file_name)
+                .unwrap_or("График.png".as_ref())
+                .into(),
+            points: [origin, xmax, ymax],
+            x,
+            y,
+            area,
+            preset,
+            settings,
+        })
+    }
+
+    pub(crate) fn save(&mut self, path: &Path, draft: Draft, area: Option<Quad>) -> Result<()> {
+        let mut project = self.project(draft, area)?;
         let dir = path
             .parent()
             .context("Не указана папка проекта")?
@@ -123,23 +150,13 @@ impl Document {
             file != image && fs::canonicalize(&file).ok().as_ref() != Some(&image),
             "Выберите для проекта имя, отличное от имени картинки."
         );
-        let [x, y] = draft.into_axes();
-        let project = Project {
-            format: 1,
-            image: relative(&image, &dir)?,
-            points: [origin, xmax, ymax],
-            x,
-            y,
-            area,
-            preset: self.preset,
-            settings: self.settings.clone(),
-        };
+        project.image = relative(&image, &dir)?;
         // Keep the sidecar only after the project has also been written.
         if self.image.is_none() {
             project.resolve()?;
             let mut tmp = tempfile::NamedTempFile::new_in(&dir)
                 .context("Не удалось создать файл картинки")?;
-            tmp.write_all(&self.clipboard)
+            tmp.write_all(&unplot::encode_png(&self.raster)?)
                 .context("Не удалось записать картинку")?;
             tmp.persist_noclobber(&image)
                 .context("Не удалось создать PNG. Выберите другое имя или папку проекта.")?;
@@ -154,7 +171,6 @@ impl Document {
         }
         self.file = Some(file);
         self.image = Some(image);
-        self.clipboard = Vec::new();
         Ok(())
     }
 }
@@ -162,9 +178,11 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unplot::Scale;
+    use unplot::{Preset, Scale};
     fn draft() -> Draft {
         Draft {
+            preset: Preset::Auto,
+            color: None,
             points: [Some([5., 40.]), Some([95., 43.]), Some([6., 3.])],
             values: ["23:59", "1,00", "00:02", "100"].map(str::to_owned),
             scales: [Scale::Linear, Scale::Log],
@@ -208,7 +226,7 @@ mod tests {
     fn reopened_project_keeps_preset_settings_and_corners() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("один.unplot.json");
-        let mut doc = Document::clipboard(png()?);
+        let mut doc = Document::from_raster(unplot::decode(&png()?)?);
         let mut q = [[-3., 4.], [105., 4.], [100., 37.], [-4., 42.]];
         doc.save(&path, draft(), Some(q))?;
         let mut p = Project::read(&path)?;
@@ -218,14 +236,18 @@ mod tests {
             ("color_tolerance".into(), json!(36)),
             ("extra".into(), json!([1, 2])),
         ]);
+        p.settings.insert("line_color".into(), json!([20, 30, 230]));
         p.save(&path)?;
         let (mut loaded, state, bytes) = Document::open(path.clone())?;
         assert_eq!(state["quad"], json!(q));
         assert_eq!(bytes, png()?);
+        let restored = || serde_json::from_value::<Draft>(state.clone());
+        assert_eq!(restored()?.preset, Preset::Steps);
+        assert_eq!(restored()?.color, Some([20, 30, 230]));
         q[0][0] = -5.;
-        loaded.save(&path, draft(), Some(q))?;
+        loaded.save(&path, restored()?, Some(q))?;
         let next = tmp.path().join("два.unplot.json");
-        loaded.save(&next, draft(), Some(q))?;
+        loaded.save(&next, restored()?, Some(q))?;
         assert!(!next.with_file_name("два.png").exists());
         for path in [path, next] {
             let p2 = Project::read(&path)?;
@@ -242,7 +264,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("копия.unplot.json");
         let sidecar = tmp.path().join("копия.png");
-        let mut doc = Document::clipboard(png()?);
+        let mut doc = Document::from_raster(unplot::decode(&png()?)?);
         assert!(doc.save(&path, draft(), Some([[0.; 2]; 4])).is_err());
         assert!(!path.exists() && !sidecar.exists());
         fs::create_dir(&path)?;
@@ -263,7 +285,7 @@ mod tests {
     fn bad_projects_report_kernel_errors() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("graph.json");
-        let mut doc = Document::clipboard(png()?);
+        let mut doc = Document::from_raster(unplot::decode(&png()?)?);
         doc.save(&path, draft(), None)?;
         let mut p = Project::read(&path)?;
         p.image = PathBuf::from("missing.png");

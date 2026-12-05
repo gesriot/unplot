@@ -49,7 +49,7 @@ logBoxes.forEach((box, i) => {
 });
 
 function blankAxes() {
-  return {points: [null, null, null], values: ["", "", "", ""], scales: ["linear", "linear"], step: 0, area: null};
+  return {points: [null, null, null], values: ["", "", "", ""], scales: ["linear", "linear"], step: 0, area: null, preset: "auto", color: null};
 }
 
 let model = blankAxes(), entries = [], entry = 0, paused = false;
@@ -63,9 +63,12 @@ function resetAxes(state) {
   cursor = drag = null;
   paused = false;
   model = blankAxes();
+  resetTrace();
   adjustedArea = false;
   if (state) {
     Object.assign(model, {points: state.points, values: state.values, scales: state.scales, step: 3});
+    model.preset = state.preset;
+    model.color = state.color;
     if (state.quad) adjustedArea = restoreArea(state.quad);
   }
   checkpoint = adjustedArea ? null : JSON.stringify(model);
@@ -141,6 +144,7 @@ function panel() {
 }
 
 function changed() {
+  traceChanged();
   revision++;
   checked = null;
   lastPoint = null;
@@ -162,6 +166,7 @@ function submitWhenChecked() {
   if (k < model.step) { record("edit"); canvas.focus(); panel(); return; }
   if (i === 0) { inputs[1].focus(); return; }
   model.step++;
+  traceChanged();
   record("confirm", entries[entry].action === "place");
   requiredFields = [];
   panel();
@@ -196,6 +201,7 @@ function scheduleAxes() {
 function requestOverlay() {
   if (!frameRequest) frameRequest = requestAnimationFrame(() => {
     frameRequest = 0;
+    submitTrace();
     drawOverlay();
     if (!picture || inFlight) return;
     if (!checked) {
@@ -283,7 +289,9 @@ function markMove() {
   moving.moved = true;
   const q = before[i].map((v, j) => Math.max(0, Math.min(
     j ? picture.naturalHeight : picture.naturalWidth, v + p[j] - start[j])));
-  model.points[i] = i === 2 ? projectY(q) : q;
+  const next = i === 2 ? projectY(q) : q;
+  if (model.points[i].every((v, j) => v === next[j])) return;
+  model.points[i] = next;
   if (i !== 2 && before[2]) model.points[2] = projectY(before[2]);
   changed();
 }
@@ -342,6 +350,7 @@ function drawOverlay() {
   if (!picture) return;
   const accent = getComputedStyle(overlay).getPropertyValue("--accent-2").trim();
   drawArea(accent);
+  drawTrace();
   const [o, , y] = model.points, n = normal();
   if (n) {
     ink.save();
@@ -384,8 +393,8 @@ function drawOverlay() {
     ink.strokeStyle = accent; ink.lineWidth = 1.5; ink.stroke();
   }
   const focus = moving && cursor ? rawPoint() : p;
-  if (focus && !drag && !spaceDown && scale < 8 &&
-      (moving || (!paused && model.step < 3 && !model.points[model.step]))) drawLoupe(focus, w, h);
+  if (focus && !drag && !spaceDown && (picking || scale < 8) &&
+      (picking || moving || (!paused && model.step < 3 && !model.points[model.step]))) drawLoupe(focus, w, h);
 }
 
 function drawLoupe(p, w, h) {

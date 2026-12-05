@@ -21,6 +21,7 @@ mod values;
 mod vertical;
 
 pub use baseline::trace_baseline;
+pub use color::sample_line_color;
 pub use export::{ExportOptions, export_table, save_text};
 pub use frame::Frame;
 pub use image::RgbImage;

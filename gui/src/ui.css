@@ -84,3 +84,18 @@ dialog { border: 1px solid var(--line); border-radius: var(--radius); padding: 2
 dialog::backdrop { background: rgba(18,27,38,.36); }
 dialog h2 { font-size: 18px; }
 dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+.trace-section { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+.trace-section h2 { font-size: 17px; letter-spacing: 0; text-transform: none; color: var(--text); }
+.trace-section select { width: 100%; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; margin-top: 7px; }
+.trace-section label:has(input) { display: block; margin: 5px 0; }
+.trace-section input { accent-color: var(--accent-2); }
+.trace-section button { padding: 4px 10px; }
+.line-info, .line-actions { display: flex; align-items: center; gap: 8px; margin: 7px 0; }
+.line-info, #metrics { font-size: 13px; font-variant-numeric: tabular-nums; }
+#swatch { width: 20px; height: 14px; border: 1px solid var(--muted); border-radius: 3px; }
+#line-width, #trace-time, #trace-status { color: var(--muted); font-size: 13px; }
+#metrics { gap: 3px 12px; margin: 8px 0; }
+#doubtful { padding: 7px 9px; margin-top: 6px; border-left: 3px solid var(--warn); background: var(--bg); font-size: 13px; }
+#pick[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+#result-mode:not(:empty), #export-csv { margin-top: 6px; }

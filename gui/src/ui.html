@@ -9,6 +9,7 @@
   <script defer src="axes.js"></script>
   <script defer src="area.js"></script>
   <script defer src="project.js"></script>
+  <script defer src="trace.js"></script>
 </head>
 <body>
   <header>
@@ -16,6 +17,7 @@
     <span id="filename"></span>
     <button data-command="open">Открыть…</button>
     <button data-command="paste">Вставить</button>
+    <button id="copy-table" disabled>Копировать</button>
     <button id="save">Сохранить</button>
     <button id="save-as">Сохранить как…</button>
   </header>
@@ -49,6 +51,36 @@
         <div class="history"><button id="resume" hidden>Продолжить</button>
           <button id="undo" disabled>Отменить</button><button id="redo" disabled>Повторить</button></div>
       </div>
+    </section>
+    <section class="trace-section" aria-labelledby="line-title">
+      <h2 id="line-title">2 Линия</h2>
+      <div class="line-info"><span id="swatch"></span><span id="line-color">–</span><span id="line-width"></span></div>
+      <div class="line-actions"><button id="pick" aria-pressed="false" disabled>Пипетка</button>
+        <button id="auto-color" disabled>Авто</button></div>
+      <p id="pick-help" class="hint" hidden>Щёлкните по линии. Esc – отмена.</p>
+    </section>
+    <section class="trace-section" aria-labelledby="preset-title">
+      <h2 id="preset-title"><label for="preset">3 Пресет</label></h2>
+      <select id="preset" disabled>
+        <option value="auto">Авто</option><option value="smooth">Плавная кривая</option>
+        <option value="steps">Ступенчатый</option><option value="noisy">Шумный сигнал</option>
+        <option value="dashed">Пунктир</option><option value="scan">Сжатый JPEG / скан</option>
+      </select>
+      <p id="result-mode" class="hint"></p>
+    </section>
+    <section class="trace-section" aria-labelledby="result-title">
+      <div class="heading"><h2 id="result-title">4 Результат</h2><span id="trace-time"></span></div>
+      <p id="trace-status" role="status">Откройте график и задайте оси.</p>
+      <p id="doubtful" hidden><strong>Результат сомнительный</strong><br>Проверьте область и цвет линии пипеткой.</p>
+      <dl id="metrics" hidden>
+        <dt>Покрытие</dt><dd id="coverage"></dd><dt>Попадание</dt><dd id="hit"></dd>
+        <dt>Частей</dt><dd id="parts"></dd><dt>Заполнено разрывов</dt><dd id="fills"></dd>
+        <dt id="count-label"></dt><dd id="point-count"></dd>
+      </dl>
+      <label><input id="show-trace" type="checkbox" checked> Показать результат (R)</label>
+      <label><input id="comma" type="checkbox" checked> Десятичная запятая</label>
+      <label id="levels-label" hidden><input id="levels" type="checkbox"> Таблица уровней</label>
+      <button id="export-csv" disabled>Сохранить CSV…</button>
     </section>
     <h2>Картинка</h2>
     <dl>

@@ -19,6 +19,21 @@ pub(crate) enum Message {
         area: Option<[[f64; 2]; 4]>,
         save_as: bool,
     },
+    Trace {
+        revision: u64,
+        draft: Option<Draft>,
+        area: Option<[[f64; 2]; 4]>,
+    },
+    Pick {
+        revision: u64,
+        point: [u32; 2],
+    },
+    Export {
+        revision: u64,
+        tsv: bool,
+        comma: bool,
+        levels: bool,
+    },
     Calibrate {
         revision: u64,
         draft: Draft,
@@ -31,6 +46,10 @@ pub(crate) enum Message {
 
 #[derive(Deserialize)]
 pub(crate) struct Draft {
+    #[serde(default)]
+    pub(crate) preset: unplot::Preset,
+    #[serde(default)]
+    pub(crate) color: Option<[u8; 3]>,
     pub(crate) points: [Option<Point>; 3],
     pub(crate) values: [String; 4],
     pub(crate) scales: [Scale; 2],

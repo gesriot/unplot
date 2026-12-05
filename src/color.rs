@@ -1,3 +1,32 @@
+/// Select the strongest RGB contrast in a clipped 5 by 5 neighborhood.
+pub fn sample_line_color(
+    image: &crate::RgbImage,
+    [x, y]: [u32; 2],
+    background: [f64; 3],
+) -> Option<[u8; 3]> {
+    if x >= image.width() || y >= image.height() {
+        return None;
+    }
+    let distance = |rgb: [u8; 3]| {
+        (0..3)
+            .map(|i| (f64::from(rgb[i]) - background[i]).powi(2))
+            .sum::<f64>()
+    };
+    let mut best = image.get_pixel(x, y).0;
+    let mut score = distance(best);
+    for j in y.saturating_sub(2)..=y.saturating_add(2).min(image.height() - 1) {
+        for i in x.saturating_sub(2)..=x.saturating_add(2).min(image.width() - 1) {
+            let rgb = image.get_pixel(i, j).0;
+            let d = distance(rgb);
+            if d > score {
+                best = rgb;
+                score = d;
+            }
+        }
+    }
+    Some(best)
+}
+
 pub(crate) struct Histogram {
     bins: Vec<[u64; 4]>,
 }
@@ -256,5 +285,20 @@ mod tests {
         assert!((m.alpha([128, 128, 255]) - 127. / 255.).abs() < 1e-6);
         assert!(m.alpha([128; 3]) < 1e-6);
         assert_eq!(Mixture::new([255.; 3], [255; 3], 22.).alpha([0; 3]), 0.);
+    }
+
+    #[test]
+    fn sampled_pixel_uses_background_and_clips_at_the_edge() {
+        let mut image =
+            crate::RgbImage::from_raw(6, 5, vec![250; 90]).expect("buffer matches 6 by 5 RGB");
+        image.get_pixel_mut(3, 2).0 = [10, 20, 180];
+        image.get_pixel_mut(0, 0).0 = [0; 3];
+        assert_eq!(
+            sample_line_color(&image, [4, 0], [250.; 3]),
+            Some([10, 20, 180])
+        );
+        assert_eq!(sample_line_color(&image, [0, 1], [250.; 3]), Some([0; 3]));
+        assert_eq!(sample_line_color(&image, [0, 1], [0.; 3]), Some([250; 3]));
+        assert_eq!(sample_line_color(&image, [6, 3], [0.; 3]), None);
     }
 }

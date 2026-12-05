@@ -96,7 +96,9 @@ function moveSide(p) {
   const minSpan = Math.min(4, bounds[2 * axis + 1] - bounds[2 * axis]);
   q[side] = side % 2 ? Math.max(q[side] + delta, q[side - 1] + minSpan)
                      : Math.min(q[side] + delta, q[side + 1] - minSpan);
+  if (model.area?.every((v, i) => v === q[i])) return;
   model.area = q;
+  traceChanged();
   panel();
   requestOverlay();
 }
@@ -104,6 +106,7 @@ function moveSide(p) {
 byId("reset-area").onclick = () => {
   model.area = null;
   record("area");
+  traceChanged();
   panel();
   requestOverlay();
 };

@@ -2,6 +2,7 @@
 
 mod axes;
 mod document;
+mod live;
 
 use axes::{Axes, Message};
 use document::{Document, name};
@@ -45,8 +46,9 @@ fn load(source: Source) -> Result<Loaded> {
                 .height
                 .try_into()
                 .context("Слишком большая высота изображения")?;
-            let bytes = unplot::encode_png(&unplot::from_rgba(width, height, &data.bytes)?)?;
-            Ok((Document::clipboard(bytes.clone()), Value::Null, bytes))
+            let doc = Document::from_raster(unplot::from_rgba(width, height, &data.bytes)?);
+            let bytes = unplot::encode_png(&doc.raster)?;
+            Ok((doc, Value::Null, bytes))
         }
     }
 }
@@ -61,6 +63,7 @@ enum Action {
     Request(Intent),
     Hover(bool),
     Finished(Result<Loaded>),
+    Traced(u64, Result<Box<live::ResultView>>),
 }
 
 fn save_location(doc: &Document, save_as: bool) -> Option<PathBuf> {
@@ -172,6 +175,10 @@ fn run() -> Result<()> {
                     include_str!("ui.html").as_bytes().into(),
                 ),
                 "/ui.css" => ("text/css", include_str!("ui.css").as_bytes().into()),
+                "/trace.js" => (
+                    "text/javascript; charset=utf-8",
+                    include_str!("trace.js").as_bytes().into(),
+                ),
                 "/area.js" => (
                     "text/javascript; charset=utf-8",
                     include_str!("area.js").as_bytes().into(),
@@ -235,6 +242,7 @@ fn run() -> Result<()> {
         .context("Не удалось запустить окно просмотра")?;
 
     let mut axes = Axes::default();
+    let mut queue = live::Queue::default();
     let mut document = None::<Document>;
     let mut staged = None;
     let mut pending = None;
@@ -246,6 +254,17 @@ fn run() -> Result<()> {
             if let Err(err) = webview.evaluate_script(&format!("receive({message})")) {
                 eprintln!("{err}");
                 error_dialog("Не удалось обновить окно просмотра");
+            }
+        };
+        let launch = |next: Option<(u64, live::Job)>| {
+            if let Some((revision, job)) = next {
+                let sender = proxy.clone();
+                if let Err(e) = thread::Builder::new().name("trace".into()).spawn(move || {
+                    let _ = sender.send_event(Action::Traced(revision, job.run()));
+                }) {
+                    let error = anyhow::Error::new(e).context("Не удалось начать расчёт");
+                    let _ = proxy.send_event(Action::Traced(revision, Err(error)));
+                }
             }
         };
         match event {
@@ -275,6 +294,57 @@ fn run() -> Result<()> {
             }
             Event::UserEvent(Action::Window(Message::Cursor { revision, point })) => {
                 notify(axes.cursor(revision, point))
+            }
+            Event::UserEvent(Action::Window(Message::Trace { revision, draft, area })) => {
+                let job = document
+                    .as_ref()
+                    .zip(draft)
+                    .map(|(doc, draft)| {
+                        Ok::<_, anyhow::Error>(live::Job {
+                            image: doc.raster.clone(),
+                            project: doc.project(draft, area)?,
+                        })
+                    })
+                    .transpose();
+                match job {
+                    Ok(job) => launch(queue.replace(revision, job)),
+                    Err(e) => {
+                        queue.replace(revision, None);
+                        notify(json!({"traced":revision, "reason":e.to_string()}));
+                    }
+                }
+            }
+            Event::UserEvent(Action::Traced(revision, result)) => {
+                let (message, next) = queue.finish(revision, result);
+                launch(next);
+                if let Some(message) = message {
+                    notify(message);
+                }
+            }
+            Event::UserEvent(Action::Window(Message::Pick { revision, point })) => {
+                let color = document
+                    .as_ref()
+                    .zip(queue.background)
+                    .and_then(|(doc, bg)| unplot::sample_line_color(&doc.raster, point, bg));
+                notify(json!({"picked": revision, "color": color}));
+            }
+            Event::UserEvent(Action::Window(Message::Export { revision, tsv, comma, levels })) => {
+                let options = unplot::ExportOptions {
+                    tsv,
+                    decimal_comma: comma,
+                    steps_table: levels,
+                };
+                let result = queue
+                    .ready
+                    .as_ref()
+                    .zip(document.as_ref())
+                    .filter(|_| revision == queue.revision)
+                    .context("Дождитесь текущего результата")
+                    .and_then(|(view, doc)| view.export(doc, options));
+                match result {
+                    Ok(note) => notify(json!({"exported": revision, "note":note})),
+                    Err(e) => notify(json!({"exported": revision, "reason": e.to_string()})),
+                }
             }
             Event::UserEvent(Action::Hover(on)) => notify(json!({ "hover": on })),
             // During loading the user has already agreed to leave the previous document.
@@ -322,6 +392,8 @@ fn run() -> Result<()> {
             Event::UserEvent(Action::Window(Message::Displayed { ok })) => {
                 loading = false;
                 if let Some(doc) = staged.take() && ok {
+                    queue.replace(queue.revision + 1, None);
+                    queue.background = None;
                     document = Some(doc);
                 }
             }

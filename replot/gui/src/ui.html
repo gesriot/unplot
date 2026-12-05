@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Replot</title>
+  <style>/* STYLE */</style>
+</head>
+<body>
+  <header>
+    <h1>Replot</h1>
+    <div class="actions">
+      <button id="open">Открыть…</button>
+      <button id="paste">Вставить</button>
+    </div>
+  </header>
+  <main>
+    <section id="stage">
+      <div id="prompt">
+        <h2>Откройте таблицу Unplot</h2>
+        <p>Перетащите файл сюда или вставьте таблицу из буфера обмена.</p>
+      </div>
+      <p id="error" role="alert" hidden></p>
+    </section>
+  </main>
+  <aside>
+    <h2>Данные</h2>
+    <p id="source">Таблица не открыта</p>
+    <dl id="summary"></dl>
+  </aside>
+  <script>/* SCRIPT */</script>
+</body>
+</html>

@@ -2488,6 +2488,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "replot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unplot",
+]
+
+[[package]]
+name = "replot-gui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "muda",
+ "replot",
+ "rfd",
+ "serde_json",
+ "tao",
+ "wry",
+]
+
+[[package]]
 name = "rfd"
 version = "0.15.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

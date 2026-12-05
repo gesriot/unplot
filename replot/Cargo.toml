@@ -1,0 +1,13 @@
+[package]
+name = "replot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+unplot = { path = ".." }
+anyhow = "1"
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"

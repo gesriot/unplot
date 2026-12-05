@@ -1,5 +1,5 @@
 [workspace]
-members = ["gui"]
+members = ["gui", "replot", "replot/gui"]
 
 [package]
 name = "unplot"
